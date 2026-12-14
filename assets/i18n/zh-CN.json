@@ -23,6 +23,7 @@
   "planet.radius": "星球半径",
   "planet.sea_level": "海平面",
   "planet.resolution": "每面分辨率",
+  "planet.display_res": "显示分辨率",
   "planet.regenerate": "重新生成",
   "planet.seed": "随机种子",
 
@@ -33,6 +34,7 @@
   "action.reset_view": "重置视角",
 
   "status.ready": "就绪",
+  "status.stage": "M1 球体渲染",
   "status.rendering": "渲染中",
   "status.picking": "拾取中",
   "status.fps": "帧率",

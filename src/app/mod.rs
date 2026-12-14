@@ -1,0 +1,140 @@
+//! 应用层入口：把窗口事件翻译成"编辑器状态的变化"。
+//!
+//! 依赖方向（洋葱架构，箭头只能往内指）：
+//!
+//! ```text
+//! main -> app -> ui        (egui，表现层)
+//!             -> render    (wgpu，渲染适配层)
+//!             -> i18n      (资源适配层)
+//!             -> planet / gen / edit   (领域层：纯逻辑，无任何 IO)
+//! ```
+//!
+//! 领域层永远不反向依赖外层；`tests/architecture.rs` 会检查这一点。
+
+pub mod editor;
+pub mod session;
+
+pub use editor::{Editor, Tool};
+
+use std::sync::Arc;
+
+use crate::i18n::Lang;
+use crate::ui;
+use session::Session;
+
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+
+/// 顶层应用：拥有编辑器状态、语言包和（延迟创建的）GPU 会话。
+pub struct App {
+    lang: Lang,
+    editor: Editor,
+    session: Option<Session>,
+    egui_ctx: egui::Context,
+    last_mouse: Option<(f64, f64)>,
+    right_down: bool,
+}
+
+impl App {
+    pub fn new() -> Self {
+        let egui_ctx = egui::Context::default();
+        egui_ctx.set_visuals(egui::Visuals::dark());
+        ui::install_cjk_font(&egui_ctx);
+        Self {
+            lang: Lang::zh_cn(),
+            editor: Editor::default(),
+            session: None,
+            egui_ctx,
+            last_mouse: None,
+            right_down: false,
+        }
+    }
+
+    /// 运行事件循环，直到窗口关闭。
+    pub fn run(mut self) -> Result<(), winit::error::EventLoopError> {
+        let event_loop = EventLoop::new()?;
+        event_loop.set_control_flow(ControlFlow::Poll);
+        event_loop.run_app(&mut self)
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.session.is_some() {
+            return;
+        }
+
+        let attrs = Window::default_attributes()
+            .with_title(self.lang.t("app.title"))
+            .with_inner_size(winit::dpi::LogicalSize::new(1440.0, 900.0));
+
+        let window = Arc::new(event_loop.create_window(attrs).expect("创建窗口失败"));
+
+        self.session = Some(Session::new(window, self.egui_ctx.clone(), &self.editor));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+
+        // 先让 egui 处理事件；它消费掉的事件不再传给后续逻辑。
+        let consumed = session.on_window_event(&event);
+
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                session.resize(size.width, size.height);
+                session.window().request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                session.redraw(&self.lang, &mut self.editor);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if !consumed && self.right_down {
+                    if let Some((lx, ly)) = self.last_mouse {
+                        let dx = (position.x - lx) as f32;
+                        let dy = (position.y - ly) as f32;
+                        session.camera.orbit(dx, dy);
+                    }
+                }
+                self.last_mouse = Some((position.x, position.y));
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if button == MouseButton::Right {
+                    self.right_down = pressed;
+                    // 重新按下时清掉"上一位置"，避免第一帧跳一大段
+                    if pressed {
+                        self.last_mouse = None;
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if !consumed {
+                    let d = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                    };
+                    session.camera.zoom(d * 0.8);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(session) = &self.session {
+            session.window().request_redraw();
+        }
+    }
+}

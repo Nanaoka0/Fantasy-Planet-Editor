@@ -1,0 +1,155 @@
+//! 表现层：egui 界面。
+//!
+//! 这一层只读 `app::Editor` 的状态、只写它的字段，不做任何计算。
+//! 所有文案走语言包（`i18n`），代码里不出现中文字面量。
+
+use crate::app::editor::{Editor, Tool};
+use crate::i18n::Lang;
+
+/// 绘制整个界面（顶栏 / 左侧工具栏 / 右侧星球参数 / 底部状态栏）。
+pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
+    egui::Panel::top("topbar").show(root, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading(lang.t("app.title"));
+            ui.label(lang.t("app.subtitle"));
+            ui.separator();
+            if ui.button(lang.t("action.generate")).clicked() {
+                editor.regenerate = true;
+            }
+            if ui.button(lang.t("action.export")).clicked() {
+                // M5 接入导出
+            }
+            if ui.button(lang.t("action.undo")).clicked() {}
+            if ui.button(lang.t("action.redo")).clicked() {}
+            ui.separator();
+            if ui.button(lang.t("action.reset_view")).clicked() {
+                editor.reset_view = true;
+            }
+        });
+    });
+
+    egui::Panel::left("tools").show(root, |ui| {
+        ui.heading(lang.t("panel.tools"));
+        ui.add_space(4.0);
+
+        for tool in Tool::ALL {
+            ui.selectable_value(&mut editor.tool, tool, lang.t(tool.label_key()));
+        }
+
+        ui.separator();
+        ui.add_space(4.0);
+
+        ui.label(lang.t("brush.radius"));
+        ui.add(
+            egui::Slider::new(&mut editor.brush.radius_m, 1_000.0..=1_000_000.0)
+                .logarithmic(true)
+                .suffix(" m"),
+        );
+
+        ui.label(lang.t("brush.strength"));
+        ui.add(egui::Slider::new(&mut editor.brush.strength, 1.0..=5_000.0).logarithmic(true));
+
+        ui.label(lang.t("brush.hardness"));
+        ui.add(egui::Slider::new(&mut editor.brush.hardness, 0.0..=0.99));
+    });
+
+    egui::Panel::right("planet").show(root, |ui| {
+        ui.heading(lang.t("panel.planet"));
+        ui.add_space(4.0);
+
+        ui.label(lang.t("planet.radius"));
+        ui.add(
+            egui::Slider::new(&mut editor.planet_radius_m, 100_000.0..=20_000_000.0)
+                .logarithmic(true)
+                .suffix(" m"),
+        );
+
+        ui.label(lang.t("planet.sea_level"));
+        ui.add(egui::Slider::new(&mut editor.sea_level_m, -4_000.0..=4_000.0).suffix(" m"));
+
+        ui.separator();
+        ui.label(lang.t("planet.display_res"));
+        egui::ComboBox::from_id_salt("display_res")
+            .selected_text(format!("{}²", editor.display_res))
+            .show_ui(ui, |ui| {
+                for res in [256u32, 384, 512, 768, 1024] {
+                    if ui
+                        .selectable_value(&mut editor.display_res, res, format!("{res}²"))
+                        .changed()
+                    {
+                        editor.regenerate = true;
+                    }
+                }
+            });
+
+        ui.label(lang.t("planet.seed"));
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut editor.seed).speed(1.0));
+            if ui.button(lang.t("planet.regenerate")).clicked() {
+                editor.regenerate = true;
+            }
+        });
+    });
+
+    egui::Panel::bottom("status").show(root, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "{} · {}",
+                lang.t("status.ready"),
+                lang.t("status.stage")
+            ));
+            ui.separator();
+            ui.label(format!(
+                "{}: {:.0} km",
+                lang.t("planet.radius"),
+                editor.planet_radius_m / 1000.0
+            ));
+            ui.separator();
+            ui.label(format!(
+                "{}: {}² × 6（目标 {}²）",
+                lang.t("planet.resolution"),
+                editor.display_res,
+                editor.export_res
+            ));
+            ui.separator();
+            ui.label(lang.t("hint.right_drag"));
+            ui.separator();
+            ui.label(lang.t("hint.scroll_size"));
+        });
+    });
+}
+
+/// 给 egui 挂一个中文字体作为回退。
+///
+/// egui 自带的字体不含 CJK，不装字体界面会全是方块。
+/// 优先选纯 TTF（TTC 字体集合在老版本字形后端上支持不稳），
+/// 全部找不到时只警告，不影响程序运行。
+pub fn install_cjk_font(ctx: &egui::Context) {
+    const CANDIDATES: &[&str] = &[
+        r"C:\Windows\Fonts\Deng.ttf",   // 等线
+        r"C:\Windows\Fonts\simhei.ttf", // 黑体
+        r"C:\Windows\Fonts\simsunb.ttf",
+        r"C:\Windows\Fonts\msyh.ttc", // 微软雅黑（集合字体，放最后兜底）
+    ];
+
+    for path in CANDIDATES {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "cjk".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        // 追加到末尾 = 作为回退字体，拉丁字符仍用 egui 默认字体
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("cjk".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        println!("[font] 已加载中文字体: {path}");
+        return;
+    }
+
+    eprintln!("[font] 未找到可用的中文字体，界面中文将显示为方块");
+}

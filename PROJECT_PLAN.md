@@ -3,7 +3,7 @@
 > 球面地形生成与编辑工具。技术上采用 **Rust + wgpu + egui**，主数据是"立方球高度图"，
 > 编辑方式为"直接在球面上刷地形"，最终交付为位图贴图。
 
-- 状态：**已确认，M0 进行中**
+- 状态：**M1 已完成（球体渲染 + 写实地球配色），M2 待开始**
 - 最后更新：2026-12-14
 - 目标平台：Windows 10/11 x64（预留 Linux/macOS 交叉编译能力）
 - 开发机：RTX 4070 Ti / VS 2022 Community（MSVC 就绪）
@@ -168,41 +168,52 @@ struct FaceData {
 
 ## 5. 架构与目录
 
+采用**洋葱架构**：依赖只能向内。领域层是纯逻辑，无 IO / GPU / 窗口 / 界面，
+因此可以脱离 GPU 跑测试；外层只是"把领域能力接到某个具体技术栈上"的适配器。
+
+| 层 | 模块 | 职责 | 允许依赖 |
+|---|---|---|---|
+| 领域层 | `planet/`, `gen/`, `edit/` | 坐标映射、高度场、噪声、地形合成、笔刷数学 | 仅 `glam` / `rayon` |
+| 应用层 | `app/editor.rs` | 编辑器状态（工具、笔刷、分辨率、种子）+ 由状态派生生成参数 | 领域层 |
+| 适配层 | `render/`, `ui/`, `i18n`, `app/session.rs` | wgpu 渲染、egui 界面、语言包、GPU 会话 | 领域层 + 应用层 |
+| 组装根 | `main.rs`, `app/App` | 窗口与事件循环，把事件翻译成状态变化 | 全部 |
+
 ```
 src/
-├── main.rs              入口、事件循环
-├── app.rs               应用状态、帧调度
+├── main.rs              仅 8 行：启动事件循环
+├── lib.rs               分层说明 + 全局常量
+├── app/
+│   ├── mod.rs           App：ApplicationHandler，事件 → 意图
+│   ├── editor.rs        Editor / Tool：纯状态与用例（无 GPU/UI）
+│   └── session.rs       Session：窗口 + 交换链 + 渲染循环（wgpu/egui）
+├── ui/mod.rs            egui 界面（只读写 Editor 字段）+ 中文字体加载
+├── i18n.rs              语言包（编译期嵌入 + 运行时 JSON）
 ├── planet/
-│   ├── cube.rs          方向 ↔ 面 UV 映射（+ 单元测试）
-│   ├── height.rs        高度图 CPU/GPU 数据、halo、脏矩形
-│   └── mesh.rs          分面网格生成、LOD、裙边
-├── render/
-│   ├── camera.rs        轨道相机、拾取射线
-│   ├── planet_pass.rs   位移 + 光照 + 海面
-│   ├── overlay.rs       笔刷圆环、目标高度指示
-│   └── sky.rs           背景/大气（v1 仅渐变）
-├── edit/
-│   ├── brush.rs         球面衰减、dab 插值、脏矩形计算
-│   ├── tools.rs         Raise/Lower/Smooth/Flatten/Slope/Canyon/River
-│   └── undo.rs          笔画级撤销
-├── gen/
-│   ├── noise.rs         simplex/fBm/ridged/warp（3D，按方向采样）
-│   ├── terrain.rs       基础高程合成
-│   ├── tectonics.rs     板块与造山带（v1.1）
-│   ├── erosion.rs       水力/热力侵蚀（v1.1）
-│   ├── hydrology.rs     填洼、流向、汇流（v1.1）
-│   └── climate.rs       温度/湿度/生物群系（v1.2）
-├── io/
-│   ├── project.rs       .fpe 读写
-│   └── export.rs        PNG16 / EXR / glTF / 经纬图
-└── ui/
-    ├── mod.rs           egui 集成
-    └── panels.rs        工具栏、参数面板、状态栏
+│   ├── cube.rs          方向 ↔ 面 UV 映射（全项目地基，11 个测试）
+│   ├── height.rs        高度场量化、halo、脏矩形
+│   ├── mesh.rs          分面网格索引
+│   └── noise.rs         3D Perlin / fBm / ridged / domain warp
+├── gen/terrain.rs       CPU 地形合成（rayon 并行）
+├── edit/brush.rs        球面衰减、slerp、dab 补间
+└── render/
+    ├── camera.rs        轨道相机
+    └── planet_renderer.rs  星球管线（位移 + 逐像素法线 + 地球配色）
 assets/shaders/
-├── planet.wgsl
-├── brush.wgsl           compute：笔刷算子
-└── export.wgsl          compute：经纬图/贴图烘焙
+├── planet.wgsl          渲染着色器
+├── brush.wgsl           compute：笔刷算子（M4）
+└── export.wgsl          compute：经纬图/贴图烘焙（M5）
+tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变胖、WGSL↔Rust 基向量
 ```
+
+**这些规则由测试强制**，不靠自觉：
+
+1. `domain_layer_has_no_outward_dependencies`：`planet/gen/edit` 里出现 `wgpu`/`winit`/`egui`/`crate::render` 直接失败；
+2. `adapters_do_not_cross_depend`：`render` 不许碰界面，`ui` 不许碰 GPU/窗口；
+3. `main_stays_thin`：`main.rs` 有效代码超过 20 行就报错，防止逻辑回流；
+4. `shader_face_bases_match_rust`：解析 `planet.wgsl` 里的 18 个基向量，逐个比对 `Face::basis()`。
+
+> 第 4 条不是形式主义：M1 的"球体缺一块"就是 GPU 与 CPU 的面基向量不同步导致的，
+> 人眼盯了半小时没发现，机器 1 毫秒就能定位。
 
 ---
 
@@ -232,25 +243,40 @@ assets/shaders/
 | winit | 0.30.13 | 0.31 还是 beta，不用 |
 | glam | 0.34 | |
 
-### M1 — 球体渲染（1 天）
-- [ ] `cube.rs`：方向 ↔ UV 双向映射 + 单元测试
-- [ ] 6 面网格：**单份 UV 网格 + 6 次实例化绘制**（顶点着色器按面常量还原位置），
-      每面 1024×1024 quad，合计 12.6M 三角形
-- [ ] 轨道相机（左键拖拽旋转、滚轮缩放、右键平移）
-- [ ] 基础 Lambert 光照 + 网格线（调试用开关）
-- **验收**：球体光滑、接缝无裂缝、无极点异常
+### M1 — 球体渲染（1 天）✅ 已完成
+- [x] `cube.rs`：方向 ↔ UV 双向映射 + 11 个单元测试（往返、边界、密度、跨面连续）
+- [x] 6 面网格：单份索引 + 6 次实例化，**一次 draw call**；零顶点缓冲，
+      顶点位置由 `vertex_index` + `instance_index` 在着色器里还原
+- [x] 轨道相机（右键拖拽旋转、滚轮缩放、重置视角）
+- [x] 高度纹理 `texture_2d_array<f32>`（R32Float × 6 层，`FLOAT32_FILTERABLE`）
+- [x] 顶点位移 + **片元逐像素法线**（与高度图分辨率解耦）
+- [x] 写实地球配色：深浅海 / 沙滩 / 草地 / 干草原 / 岩石 / 雪线 / 极冰 / 海面高光 / 大气边缘光
+- [x] 显示分辨率可切换 256/384/512/768/1024²（512² 生成约 105 ms）
+- **验收结果**：球体完整、无裂缝、无极点异常、光照与配色自然
 
-> 网格策略说明：8192² 的高度图对应 6710 万 texel/面，网格不可能同分辨率。
-> 采用"粗网格 + 顶点着色器采样高度位移"，几何轮廓由网格密度决定（1024 quad/面 ≈
-> 8 texel/quad），细节由法线与反照率贴图补足。后续如需更锐利的山脊轮廓，再上
-> 自适应四叉树或硬件细分。v1 先保证"全球 60fps + 编辑手感"。
+> **M1 踩坑记录（重要，后续别再踩）：**
+> 1. **`switch` 的 `default` 会兜住面 0**。WGSL 里只写了 `case 1u..4u` + `default`，
+>    面 0（+X）于是用了 -Z 面的基向量 → 右侧缺一大块、剩余部分发暗。
+>    现在基向量改成 6×3 数组，并由 `tests/architecture.rs` 与 Rust 侧逐项比对。
+> 2. **面基必须是右手系**（`u × v = main`），否则三角形绕序反、被背面剔除。
+>    原始 `+X/-X` 两面是左手系；`every_triangle_faces_outward` 直接算三角形法线守住这一点。
+> 3. **wgpu 30 要求渲染管线的深度状态与 render pass 完全一致**：egui 管线没有深度，
+>    所以必须拆成"星球 pass（有深度）"+"egui pass（无深度）"两个 pass。
+> 4. `glam 0.34` 移除了 `Mat4::look_at_rh` / `perspective_rh`，改用
+>    `glam::camera::rh::{view::look_at_mat4, proj::directx::perspective}`（DX 约定 Z∈[0,1]）。
+> 5. 工具链踩坑：**不要**用 `Get-Content -Raw | Set-Content` 改 Rust 源码
+>    （PowerShell 5.1 按 ANSI 解码会吞掉中文注释后的引号与换行，产生语法错误）。
 
-### M2 — 高度图与位移（1.5 天）
-- [ ] 高度图纹理（R32Float，`FLOAT32_FILTERABLE`）
-- [ ] 顶点着色器采样位移 + 片元实时法线（差分求导）
-- [ ] 3D 噪声生成初始地形（fBm + ridged）
-- [ ] 海平面渲染（半透明水面）
-- **验收**：看到一个有山有海的星球，旋转流畅 60fps
+### M2 — 更高分辨率与 GPU 生成（1.5 天）
+- [x] ~~高度图纹理（R32Float，`FLOAT32_FILTERABLE`）~~（M1 已提前完成）
+- [x] ~~顶点着色器采样位移~~（M1 已完成）
+- [x] ~~片元实时法线~~（M1 已完成）
+- [x] ~~3D 噪声生成初始地形（fBm + ridged）~~（M1 的 CPU 版）
+- [ ] 地形生成迁移到 GPU compute（2048²/面 < 1 s），CPU 版保留为回退
+- [ ] 半透明水面（海平面以下的水体着色 + 深度色）
+- [ ] 网格分辨率随显示分辨率自适应（当前固定 256 quad/面）
+- [ ] 帧时间统计（状态栏显示 ms / fps）
+- **验收**：8192²/面 时旋转流畅 60fps，水面有厚度感
 
 ### M3 — 拾取与笔刷光标（0.5 天）
 - [ ] 屏幕射线 → 球面求交（解析解）

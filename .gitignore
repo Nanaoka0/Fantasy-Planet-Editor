@@ -11,7 +11,9 @@ run.err
 check.txt
 test.txt
 tree.txt
-shot.png
+b.txt
+shot*.png
+crop.png
 
 # 编辑器/系统
 .vscode/

@@ -72,12 +72,14 @@ impl Face {
     /// 该面的基向量 `(main, u_axis, v_axis)`。
     ///
     /// `main` 指向该面的外法线，`u_axis` / `v_axis` 构成面内的正交基。
-    /// 这组基的选取保证：从面外看（沿 `-main` 方向），`u` 向右、`v` 向上。
+    /// 这组基的选取保证：从面外看（沿 `-main` 方向），`u` 向右、`v` 向上，
+    /// 且始终满足 **`u × v = main`（右手系）**——这样六个面的三角形绕序一致，
+    /// 背面剔除才不会误删半个星球。
     #[inline]
     pub fn basis(self) -> (Vec3, Vec3, Vec3) {
         match self {
-            Face::Px => (Vec3::X, Vec3::Z, Vec3::Y),
-            Face::Nx => (-Vec3::X, -Vec3::Z, Vec3::Y),
+            Face::Px => (Vec3::X, -Vec3::Z, Vec3::Y),
+            Face::Nx => (-Vec3::X, Vec3::Z, Vec3::Y),
             Face::Py => (Vec3::Y, Vec3::X, -Vec3::Z),
             Face::Ny => (-Vec3::Y, Vec3::X, Vec3::Z),
             Face::Pz => (Vec3::Z, Vec3::X, Vec3::Y),
@@ -306,5 +308,19 @@ mod tests {
         assert!(small <= large);
         // 角半径足够大时，六个面全部被覆盖（含对跖面）
         assert_eq!(large, FACE_COUNT);
+    }
+
+    #[test]
+    fn all_faces_are_right_handed() {
+        // u × v 必须等于外法线。否则三角形绕序会有一半是反的，
+        // 开启背面剔除时整块面会消失（M1 实际踩过这个坑）。
+        for face in Face::ALL {
+            let (main, u, v) = face.basis();
+            let cross = u.cross(v);
+            assert!(
+                (cross - main).length() < 1e-6,
+                "{face:?}: u×v = {cross:?}，应为 {main:?}"
+            );
+        }
     }
 }
