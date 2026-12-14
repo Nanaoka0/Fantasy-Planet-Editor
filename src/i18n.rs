@@ -1,0 +1,126 @@
+//! 极简国际化。
+//!
+//! 设计约束（见 `PROJECT_PLAN.md` §8.5）：
+//!  - 界面文案一律走 `t("key")`，代码里不出现中文硬编码；
+//!  - 语言包是 JSON，键值都是字符串；
+//!  - 中文包**编译期嵌入**（`include_str!`），所以发布版不依赖外部文件；
+//!  - 也支持运行时从 `assets/i18n/*.json` 加载，方便用户自己改；
+//!  - 缺失键时返回键名本身，并在首次访问时记录一次警告。
+
+use std::collections::HashMap;
+
+/// 一个语言包。
+pub struct Lang {
+    /// 语言标识，例如 `zh-CN`。
+    pub id: String,
+    map: HashMap<String, String>,
+}
+
+impl Lang {
+    /// 内置中文包。
+    pub fn zh_cn() -> Self {
+        Self::from_json("zh-CN", include_str!("../assets/i18n/zh-CN.json"))
+            .expect("内置语言包必须合法")
+    }
+
+    /// 从 JSON 文本解析。失败时返回错误信息。
+    pub fn from_json(id: &str, json: &str) -> Result<Self, String> {
+        let map: HashMap<String, String> =
+            serde_json::from_str(json).map_err(|e| format!("语言包解析失败: {e}"))?;
+        Ok(Self {
+            id: id.to_string(),
+            map,
+        })
+    }
+
+    /// 从磁盘加载语言包。
+    pub fn from_file(id: &str, path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("读取语言包失败 {}: {e}", path.display()))?;
+        Self::from_json(id, &text)
+    }
+
+    /// 取文案。缺失时返回键名，保证界面不会显示空白。
+    pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
+        match self.map.get(key) {
+            Some(s) => s.as_str(),
+            None => {
+                // 只在缺失时记录，避免每帧刷屏
+                static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                    std::sync::OnceLock::new();
+                let set = WARNED.get_or_init(|| std::sync::Mutex::new(Default::default()));
+                if let Ok(mut set) = set.lock() {
+                    if set.insert(key.to_string()) {
+                        eprintln!("[i18n] 缺少文案键: {key}");
+                    }
+                }
+                key
+            }
+        }
+    }
+
+    /// 是否包含某个键（用于测试与校验）。
+    pub fn has(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// 键数量。
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_pack_parses() {
+        let lang = Lang::zh_cn();
+        assert_eq!(lang.id, "zh-CN");
+        assert!(lang.len() > 20, "语言包太小: {}", lang.len());
+    }
+
+    #[test]
+    fn required_keys_exist() {
+        let lang = Lang::zh_cn();
+        // 界面上一定会用到的键，缺一个就会显示成英文键名
+        for key in [
+            "app.title",
+            "tool.raise",
+            "tool.lower",
+            "tool.smooth",
+            "tool.flatten",
+            "tool.slope",
+            "brush.radius",
+            "brush.strength",
+            "brush.hardness",
+            "action.export",
+            "status.ready",
+        ] {
+            assert!(lang.has(key), "缺少必需键: {key}");
+        }
+    }
+
+    #[test]
+    fn missing_key_falls_back_to_key() {
+        let lang = Lang::zh_cn();
+        assert_eq!(lang.t("no.such.key"), "no.such.key");
+    }
+
+    #[test]
+    fn translation_is_not_key() {
+        let lang = Lang::zh_cn();
+        assert_ne!(lang.t("app.title"), "app.title");
+        assert_eq!(lang.t("app.title"), "幻想星球编辑器");
+    }
+
+    #[test]
+    fn invalid_json_is_error() {
+        assert!(Lang::from_json("x", "{ not json }").is_err());
+    }
+}

@@ -1,0 +1,48 @@
+{
+  "app.title": "幻想星球编辑器",
+  "app.subtitle": "球面地形生成与雕刻",
+
+  "panel.tools": "工具",
+  "panel.planet": "星球",
+  "panel.layers": "图层",
+  "panel.status": "状态",
+
+  "tool.raise": "抬升",
+  "tool.lower": "降低",
+  "tool.smooth": "平滑",
+  "tool.flatten": "压平",
+  "tool.slope": "坡度",
+  "tool.canyon": "开凿峡谷",
+  "tool.river": "绘制河流",
+
+  "brush.radius": "笔刷半径",
+  "brush.strength": "强度",
+  "brush.hardness": "硬度",
+  "brush.size_unit": "米",
+
+  "planet.radius": "星球半径",
+  "planet.sea_level": "海平面",
+  "planet.resolution": "每面分辨率",
+  "planet.regenerate": "重新生成",
+  "planet.seed": "随机种子",
+
+  "action.generate": "生成星球",
+  "action.export": "导出贴图",
+  "action.undo": "撤销",
+  "action.redo": "重做",
+  "action.reset_view": "重置视角",
+
+  "status.ready": "就绪",
+  "status.rendering": "渲染中",
+  "status.picking": "拾取中",
+  "status.fps": "帧率",
+  "status.elevation": "海拔",
+  "status.texel": "像素尺寸",
+
+  "unit.m": "米",
+  "unit.km": "公里",
+
+  "hint.shift_invert": "按住 Shift 反向",
+  "hint.scroll_size": "滚轮调整笔刷大小",
+  "hint.right_drag": "右键拖动旋转视角"
+}
