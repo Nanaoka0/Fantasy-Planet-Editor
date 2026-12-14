@@ -9,7 +9,10 @@ use std::time::Instant;
 use crate::app::editor::Editor;
 use crate::gen::terrain::generate_faces;
 use crate::i18n::Lang;
+use crate::planet::height::{HeightField, HeightRange};
+use crate::planet::pick::{self, Ray, Relief, SurfaceHit};
 use crate::render::camera::OrbitCamera;
+use crate::render::cursor::CursorRenderer;
 use crate::render::planet_renderer::PlanetRenderer;
 use crate::render::terrain_gen::TerrainGen;
 use crate::ui;
@@ -30,6 +33,14 @@ pub struct Session {
     pub planet: PlanetRenderer,
     /// GPU 地形生成器。设备创建失败时为 `None`，此时走 CPU 回退。
     terrain_gen: Option<TerrainGen>,
+    /// 上次显示光标的位置（物理像素）。窗口坐标 → 射线要用它。
+    cursor_px: Option<(f32, f32)>,
+    /// 当前命中的地表点；`None` 表示鼠标没落在星球上。
+    hover: Option<SurfaceHit>,
+    /// 逐点贴地的笔刷圆环。
+    cursor: CursorRenderer,
+    /// CPU 权威高度场：拾取、光标贴地、后续笔刷编辑都读它。
+    heights: HeightField,
     /// 上一帧结束时刻，用于帧时间统计。
     last_frame_at: Option<Instant>,
 }
@@ -94,6 +105,7 @@ impl Session {
 
         let planet = PlanetRenderer::new(&device, config.format, width, height);
         let terrain_gen = TerrainGen::new(&device);
+        let cursor_renderer = CursorRenderer::new(&device, config.format);
 
         let mut camera = OrbitCamera::default();
         camera.planet_radius = editor.planet_radius_m;
@@ -111,6 +123,14 @@ impl Session {
             camera,
             planet,
             terrain_gen: Some(terrain_gen),
+            cursor_px: None,
+            hover: None,
+            cursor: cursor_renderer,
+            heights: HeightField::with_range(
+                editor.display_res,
+                crate::DEFAULT_HALO,
+                HeightRange::DEFAULT,
+            ),
             last_frame_at: None,
         };
 
@@ -149,6 +169,11 @@ impl Session {
         let queue = &self.queue;
         self.planet.ensure_height(device, res);
 
+        // CPU 权威高度场跟着分辨率走（拾取与后续笔刷都读它）
+        if self.heights.res() != res {
+            self.heights = HeightField::with_range(res, crate::DEFAULT_HALO, HeightRange::DEFAULT);
+        }
+
         let gpu_ready = editor.use_gpu && self.terrain_gen.as_ref().is_some_and(|g| g.supports(res));
 
         if gpu_ready {
@@ -169,8 +194,14 @@ impl Session {
             queue.submit(Some(encoder.finish()));
             // 等 GPU 真正写完：既给出真实耗时，也保证本帧渲染能读到新地形。
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+            // 把 GPU 结果读回 CPU 高度场。代价是一次 6×res²×4 字节的传输
+            // （2048² 约 100 MB），换来拾取和笔刷不需要任何 GPU 同步。
+            let faces = self.readback_heights(res);
+            self.heights.set_all_meters(&faces);
         } else {
             let faces = generate_faces(res, &params);
+            self.heights.set_all_meters(&faces);
             self.planet.upload(device, queue, res, &faces);
         }
 
@@ -183,6 +214,119 @@ impl Session {
             editor.gen_ms.unwrap(),
             if gpu_ready { "GPU" } else { "CPU" }
         );
+    }
+
+    /// 把高度纹理读回 CPU（六个面，米）。
+    ///
+    /// `copy_texture_to_buffer` 要求每行 256 字节对齐，所以按需填充行尾。
+    fn readback_heights(&self, res: u32) -> Vec<Vec<f32>> {
+        let row_bytes = res as usize * 4;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let layer_bytes = padded_row * res as usize;
+        let total = layer_bytes * 6;
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("height-readback"),
+            size: total as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("height-readback-encoder"),
+            });
+        for layer in 0..6u32 {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: self.planet.height_texture(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: (layer as usize * layer_bytes) as u64,
+                        bytes_per_row: Some(padded_row as u32),
+                        rows_per_image: Some(res),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: res,
+                    height: res,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let mut out = Vec::with_capacity(6);
+        {
+            let data = slice
+                .get_mapped_range()
+                .expect("高度回读缓冲映射失败");
+            for layer in 0..6usize {
+                let base = layer * layer_bytes;
+                let mut face = Vec::with_capacity(res as usize * res as usize);
+                for row in 0..res as usize {
+                    let start = base + row * padded_row;
+                    let row_data: &[f32] =
+                        bytemuck::cast_slice(&data[start..start + row_bytes]);
+                    face.extend_from_slice(row_data);
+                }
+                out.push(face);
+            }
+        }
+        staging.unmap();
+        out
+    }
+
+    /// 记录鼠标位置（物理像素）；下一帧重新拾取。
+    pub fn set_cursor(&mut self, x: f32, y: f32) {
+        self.cursor_px = Some((x, y));
+    }
+
+    /// 鼠标离开窗口 / 移到界面上：隐藏光标并丢弃命中。
+    pub fn clear_cursor(&mut self) {
+        self.cursor_px = None;
+        self.hover = None;
+        self.cursor.clear();
+    }
+
+    /// 屏幕像素 -> 世界射线 -> 位移表面求交。
+    fn pick_at(&self, editor: &Editor) -> Option<SurfaceHit> {
+        let (x, y) = self.cursor_px?;
+        let w = self.config.width.max(1) as f32;
+        let h = self.config.height.max(1) as f32;
+        // NDC：x 向右、y 向上
+        let ndc = glam::Vec2::new(2.0 * x / w - 1.0, 1.0 - 2.0 * y / h);
+        let ray: Ray = self.camera.ray_from_ndc(ndc, w / h);
+        let range = self.heights.range();
+        let relief = Relief {
+            min_m: range.min_m,
+            max_m: range.max_m,
+        };
+        pick::ray_surface(&ray, editor.planet_radius_m, &self.heights, relief)
+    }
+
+    /// 把「约 N 个屏幕像素」换算成命中点处的角宽，让光标线宽缩放时恒定。
+    fn cursor_width_rad(&self, editor: &Editor, point: glam::Vec3) -> f32 {
+        let screen_h = self.config.height.max(1) as f32;
+        let depth = (self.camera.eye() - point).length().max(1.0);
+        // 视锥在该深度上的世界高度 = 2 * d * tan(fov/2)
+        let world_per_px = 2.0 * depth * (self.camera.fov_y * 0.5).tan() / screen_h;
+        let half_width_px = 1.3;
+        (world_per_px * half_width_px / editor.planet_radius_m.max(1.0)).clamp(1e-7, 0.05)
     }
 
     /// 重置视角到默认的"看一个完整星球"的位置。
@@ -218,6 +362,36 @@ impl Session {
         }
 
         self.camera.set_radius(editor.planet_radius_m);
+
+        // 截图的确定性开关：`FPE_CURSOR="x,y"` 会把光标钉在该客户区像素上，
+        // 免得自动截图时被真人鼠标抢走。只在 debug 构建里生效。
+        #[cfg(debug_assertions)]
+        if self.cursor_px.is_none() {
+            if let Some(px) = demo_cursor() {
+                self.cursor_px = Some(px);
+            }
+        }
+
+        // 拾取：把鼠标映射成射线打到位移表面上。
+        // 命中后按当前笔刷重建贴地圆环；没命中就隐藏光标。
+        let hover = self.pick_at(editor);
+        self.hover = hover;
+        editor.hover_elev_m = hover.map(|h| h.height_m);
+        match hover {
+            Some(hit) => {
+                let width_rad = self.cursor_width_rad(editor, hit.point);
+                self.cursor.update(
+                    &self.queue,
+                    &self.heights,
+                    editor.planet_radius_m,
+                    hit.dir,
+                    editor.brush.radius_m,
+                    editor.brush.hardness,
+                    width_rad,
+                );
+            }
+            None => self.cursor.clear(),
+        }
 
         // 拿一帧交换链纹理
         let frame = match self.surface.get_current_texture() {
@@ -283,6 +457,7 @@ impl Session {
             0.0,
             aspect,
         );
+        self.cursor.prepare(&self.queue, &self.camera, aspect);
 
         let view = frame
             .texture
@@ -320,6 +495,8 @@ impl Session {
             });
             let mut pass = pass.forget_lifetime();
             self.planet.draw(&mut pass);
+            // 光标画在水面之后：海里也能看见；深度测试会被山挡住
+            self.cursor.draw(&mut pass);
         }
 
         {
@@ -354,4 +531,19 @@ impl Session {
         // egui 0.38 要求显式消费完增量，否则 TexturesDelta 的 Drop 会 panic
         full_output.textures_delta.clear();
     }
+}
+
+/// 读取 `FPE_CURSOR="x,y"`（客户区像素）作为虚拟光标位置，用于自动化截图。
+///
+/// 只在 debug 构建里生效：真跑截图脚本时物理鼠标会被操作者抢走，
+/// 钉不住位置就拍不到笔刷光标。release 构建没有这个开关。
+#[cfg(debug_assertions)]
+fn demo_cursor() -> Option<(f32, f32)> {
+    use std::sync::OnceLock;
+    static POS: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    *POS.get_or_init(|| {
+        let raw = std::env::var("FPE_CURSOR").ok()?;
+        let (x, y) = raw.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    })
 }

@@ -4,6 +4,7 @@
 //! `render` 依赖 wgpu，只在真正跑起来时工作。
 
 pub mod camera;
+pub mod cursor;
 pub mod planet_renderer;
 pub mod terrain_gen;
 

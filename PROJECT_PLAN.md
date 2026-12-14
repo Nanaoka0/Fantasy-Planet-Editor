@@ -3,7 +3,7 @@
 > 球面地形生成与编辑工具。技术上采用 **Rust + wgpu + egui**，主数据是"立方球高度图"，
 > 编辑方式为"直接在球面上刷地形"，最终交付为位图贴图。
 
-- 状态：**M2 已完成（网格自适应 + 半透明水面 + GPU compute 生成），M3 待开始**
+- 状态：**M3 已完成（拾取 + 贴地笔刷光标），M4 待开始**
 - 最后更新：2026-12-14
 - 目标平台：Windows 10/11 x64（预留 Linux/macOS 交叉编译能力）
 - 开发机：RTX 4070 Ti / VS 2022 Community（MSVC 就绪）
@@ -190,16 +190,21 @@ src/
 ├── i18n.rs              语言包（编译期嵌入 + 运行时 JSON）
 ├── planet/
 │   ├── cube.rs          方向 ↔ 面 UV 映射（全项目地基，11 个测试）
-│   ├── height.rs        高度场量化、halo、脏矩形
+│   ├── height.rs        高度场量化、halo、脏矩形、CPU 权威 HeightField
 │   ├── mesh.rs          分面网格索引
+│   ├── pick.rs          射线 ↔ 位移球面求交、贴地圆环方向
 │   └── noise.rs         3D Perlin / fBm / ridged / domain warp
 ├── gen/terrain.rs       CPU 地形合成（rayon 并行）
 ├── edit/brush.rs        球面衰减、slerp、dab 补间
 └── render/
-    ├── camera.rs        轨道相机
+    ├── camera.rs        轨道相机（含 NDC → 世界射线）
+    ├── cursor.rs        贴地笔刷圆环（逐顶点贴地）
+    ├── terrain_gen.rs   compute 地形生成 + 回读
     └── planet_renderer.rs  星球管线（位移 + 逐像素法线 + 地球配色）
 assets/shaders/
-├── planet.wgsl          渲染着色器
+├── planet.wgsl          渲染着色器（地形 + 水面）
+├── terrain_gen.wgsl     compute：地形生成
+├── cursor.wgsl          笔刷光标
 ├── brush.wgsl           compute：笔刷算子（M4）
 └── export.wgsl          compute：经纬图/贴图烘焙（M5）
 tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变胖、WGSL↔Rust 基向量
@@ -298,11 +303,29 @@ tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变�
 > 5. **`egui::Panel` 的声明顺序 = 切空间的顺序**：底部状态栏要放在左/右面板之前，
 >    否则宽度只剩中间那块。
 
-### M3 — 拾取与笔刷光标（0.5 天）
-- [ ] 屏幕射线 → 球面求交（解析解）
-- [ ] 射线 → 位移表面精化（球面步进 8~16 步）
-- [ ] 贴地圆环光标（内圈硬边 + 外圈软边）
-- **验收**：光标在任何位置严格贴合地形起伏
+### M3 — 拾取与笔刷光标（0.5 天）✅ 已完成
+- [x] 屏幕射线 → 球面求交（解析解 `Ray::sphere_interval`）
+- [x] 射线 → 位移表面精化（壳体定界 + 128 段步进 + 24 次二分）
+- [x] 贴地圆环光标（外圈 = 笔刷半径，内圈 = 半径×硬度，逐个顶点按高度场贴地）
+- [x] CPU 权威高度场 `HeightField`（6 面 × u16 + halo），GPU 生成结果回读进它
+- **验收结果**：
+  - 光标在山脊/斜坡上严格贴合起伏（单元测试断言每个顶点都在 `半径 + h(dir)` 球面上）
+  - 状态栏实时显示光标海拔（`海拔: -19 m`），说明整条拾取链路可用
+  - 光标被地形正确遮挡（画在星球 pass 内，深度测试 `LessEqual` + 负 depth bias）
+  - 12 个新单测：射线-球解析、台阶地形不穿透、掠射不命中、环的角度/闭合/极点稳定性
+
+> **M3 踩坑记录：**
+> 1. **光标必须是几何体，不能是屏幕空间圆**。屏幕圆在山坡上会“飘”，
+>    只有逐顶点按高度场贴地才会真正贴合起伏。
+> 2. **拾取要先定界再步进**：直接用包围球整条弦去步进，128 段也才 78 km/段，
+>    细山脊会被穿透。先与「半径+最低海拔」的内球求交，把搜索区间压到约 20 km 的壳厚，
+>    同样段数下精度提高三个数量级。
+> 3. **GPU 生成后要回读成 CPU 高度场**：拾取/后续笔刷都读 CPU，
+>    不然每帧都要和 GPU 同步。2048² 回读 100 MB + 量化，按面并行后约 70 ms。
+> 4. `wgpu 30` 的 `VertexState.buffers` 是 `&[Option<VertexBufferLayout>]`、
+>    `get_mapped_range()` 返回 `Result`，别照旧版写法抄。
+> 5. 自动化截图时真人手会挪走鼠标 → 加 `FPE_CURSOR="x,y"`（仅 debug）钉住虚拟光标，
+>    并把 `PrintWindow` 改成「整窗位图 + `ClientToScreen` 裁剪」，否则底部 31px 会被裁掉。
 
 ### M4 — 编辑工具（3 天，核心）
 - [ ] `brush.rs`：球面衰减、dab 间距插值、脏矩形

@@ -22,6 +22,9 @@ public class Cap32
     [DllImport("user32.dll")]
     static extern bool ClientToScreen(IntPtr h, ref POINT p);
 
+    [DllImport("user32.dll")]
+    static extern bool SetCursorPos(int x, int y);
+
     public struct RECT
     {
         public int Left;
@@ -36,7 +39,8 @@ public class Cap32
         public int Y;
     }
 
-    public static string Shoot(IntPtr hwnd, int clientW, int clientH, string path)
+    public static string Shoot(IntPtr hwnd, int clientW, int clientH, string path,
+        int mouseX = -1, int mouseY = -1)
     {
         RECT wr;
         RECT cr;
@@ -47,7 +51,26 @@ public class Cap32
         int frameH = (wr.Bottom - wr.Top) - (cr.Bottom - cr.Top);
 
         MoveWindow(hwnd, 40, 40, clientW + frameW, clientH + frameH, true);
-        Thread.Sleep(1500);
+        Thread.Sleep(300);
+
+        // 需要验证「笔刷光标」时，把鼠标移到客户区内的指定位置。
+        // 真人手边的鼠标会把它抢走，所以等待期间反复钉住。
+        if (mouseX >= 0 && mouseY >= 0)
+        {
+            POINT target = new POINT();
+            target.X = mouseX;
+            target.Y = mouseY;
+            ClientToScreen(hwnd, ref target);
+            for (int i = 0; i < 30; i++)
+            {
+                SetCursorPos(target.X, target.Y);
+                Thread.Sleep(50);
+            }
+        }
+        else
+        {
+            Thread.Sleep(1500);
+        }
 
         GetWindowRect(hwnd, out wr);
         GetClientRect(hwnd, out cr);

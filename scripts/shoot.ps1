@@ -4,7 +4,9 @@ param(
     [string]$Out = "shot.png",
     [int]$Wait = 6,
     [int]$WinW = 1440,
-    [int]$WinH = 860
+    [int]$WinH = 860,
+    [int]$MouseX = -1,
+    [int]$MouseY = -1
 )
 
 Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot "cap32.cs")
@@ -31,7 +33,7 @@ if (-not $target) {
     exit 1
 }
 
-[Cap32]::Shoot($target.MainWindowHandle, $WinW, $WinH, (Join-Path $root $Out))
+[Cap32]::Shoot($target.MainWindowHandle, $WinW, $WinH, (Join-Path $root $Out), $MouseX, $MouseY)
 Start-Sleep -Milliseconds 200
 Stop-Process -Id $target.Id -Force
 Get-Content "$root\run.out" -Encoding utf8 -ErrorAction SilentlyContinue | Select-Object -First 6

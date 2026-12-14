@@ -81,6 +81,22 @@ impl OrbitCamera {
         self.distance = (self.distance * factor)
             .clamp(self.planet_radius * 1.02, self.planet_radius * 30.0);
     }
+
+    /// 由归一化设备坐标（x 向右、y 向上，范围 `[-1, 1]`）生成世界空间射线。
+    ///
+    /// 用**投影矩阵的逆**反算近裁面上的点，而不是自己拼基向量：
+    /// 这样射线与光栅化用的是同一套矩阵，任何相机参数变化都不会让光标跑偏。
+    pub fn ray_from_ndc(&self, ndc: glam::Vec2, aspect: f32) -> crate::planet::pick::Ray {
+        let eye = self.eye();
+        let inv = self.view_proj(aspect).inverse();
+        // DirectX 约定：NDC 的 z = 0 就是近裁面
+        let p = inv * glam::Vec4::new(ndc.x, ndc.y, 0.0, 1.0);
+        let near = p.truncate() / p.w;
+        crate::planet::pick::Ray::new(eye, near - eye).unwrap_or(crate::planet::pick::Ray {
+            origin: eye,
+            dir: Vec3::NEG_Z,
+        })
+    }
 }
 
 #[cfg(test)]

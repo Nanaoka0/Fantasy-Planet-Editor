@@ -67,6 +67,8 @@ pub struct Editor {
     pub gen_on_gpu: bool,
     /// 最近一帧的耗时（毫秒，指数滑动平均），由会话写入。
     pub frame_ms: f32,
+    /// 光标命中处的地表海拔（米）；`None` 表示鼠标不在星球上。
+    pub hover_elev_m: Option<f32>,
     /// 请求重新生成地形（每帧开头消费）。
     pub regenerate: bool,
     /// 请求重置视角。
@@ -87,6 +89,7 @@ impl Default for Editor {
             gen_ms: None,
             gen_on_gpu: false,
             frame_ms: 0.0,
+            hover_elev_m: None,
             regenerate: false,
             reset_view: false,
         }

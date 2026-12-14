@@ -68,6 +68,13 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                 };
                 ui.label(gen_text);
                 ui.separator();
+                match editor.hover_elev_m {
+                    Some(m) => {
+                        ui.label(format!("{}: {:+.0} m", lang.t("status.elevation"), m))
+                    }
+                    None => ui.label(format!("{}: —", lang.t("status.elevation"))),
+                };
+                ui.separator();
                 let fps = if editor.frame_ms > 0.0 {
                     1000.0 / editor.frame_ms
                 } else {

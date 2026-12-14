@@ -11,6 +11,8 @@
 
 use glam::Vec3;
 
+use crate::planet::cube::{face_st_from_dir, Face};
+
 /// 量化范围：把 `u16` 线性映射到米。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeightRange {
@@ -268,6 +270,26 @@ impl FaceHeight {
         (dir_center - tangent_u * du - tangent_v * dv).normalize_or_zero()
     }
 
+    /// 用一整张 `res × res` 的量化数据覆盖面内容（**不动 halo**）。
+    ///
+    /// `data` 为行优先、`y` 随 `t` 增长（与 `generate_faces` 的输出同序）。
+    /// 这是热路径（8192² 时 6700 万像素），所以按行 `copy_from_slice`，
+    /// 不走逐像素的 `set`。
+    ///
+    /// # Panics
+    /// `data` 长度必须等于 `res²`。
+    pub fn write_res(&mut self, data: &[u16]) {
+        let res = self.res as usize;
+        assert_eq!(data.len(), res * res, "面数据尺寸不符");
+        let stride = self.stride as usize;
+        let h = self.halo as usize;
+        for y in 0..res {
+            let dst = (y + h) * stride + h;
+            let src = y * res;
+            self.data[dst..dst + res].copy_from_slice(&data[src..src + res]);
+        }
+    }
+
     /// 从另一个面（或自身）的像素数据填充 halo。
     ///
     /// 由调用方提供“对某个 halo 像素，应该从哪个面的哪个像素取”的映射，
@@ -289,6 +311,108 @@ impl FaceHeight {
                 }
             }
         }
+    }
+}
+
+/// 六个面的高度场（CPU 权威副本）。
+///
+/// 这是**唯一的地形真数据**：编辑（M4 的笔刷）改这里，再按脏矩形上传到 GPU；
+/// 拾取、光标贴地、导出都从这里读。GPU 生成的 f32 结果也会被读数回来量化进这里。
+///
+/// 六个面各自带 halo（4px 从邻面复制），保证平滑/法线这类邻域运算跨面正确。
+pub struct HeightField {
+    res: u32,
+    halo: u32,
+    range: HeightRange,
+    faces: [FaceHeight; 6],
+}
+
+impl HeightField {
+    /// 建一份全零的高度场（等价于最低海拔）。
+    pub fn new(res: u32, halo: u32) -> Self {
+        Self::with_range(res, halo, HeightRange::DEFAULT)
+    }
+
+    /// 用指定量程建一份空高度场。
+    pub fn with_range(res: u32, halo: u32, range: HeightRange) -> Self {
+        Self {
+            res,
+            halo,
+            range,
+            faces: std::array::from_fn(|_| FaceHeight::new(res, halo)),
+        }
+    }
+
+    #[inline]
+    pub fn res(&self) -> u32 {
+        self.res
+    }
+
+    #[inline]
+    pub fn halo(&self) -> u32 {
+        self.halo
+    }
+
+    #[inline]
+    pub fn range(&self) -> HeightRange {
+        self.range
+    }
+
+    /// 按面索引读取（`Face as usize`）。
+    #[inline]
+    pub fn face(&self, face: Face) -> &FaceHeight {
+        &self.faces[face as usize]
+    }
+
+    /// 按面索引可变读取。
+    #[inline]
+    pub fn face_mut(&mut self, face: Face) -> &mut FaceHeight {
+        &mut self.faces[face as usize]
+    }
+
+    /// 把一张 `res²` 的**米**数据（行优先，`y` 随 `t` 增长）量化后写进某个面。
+    pub fn set_face_meters(&mut self, face: Face, meters: &[f32]) {
+        let range = self.range;
+        let quantized: Vec<u16> = meters.iter().map(|&m| range.to_u16(m)).collect();
+        self.face_mut(face).write_res(&quantized);
+    }
+
+    /// 把六个面的米数据一次性写入（顺序同 `Face::ALL`）。
+    ///
+    /// 量化在 8192² 时是 6700 万次浮点运算，单线程要几十毫秒，
+    /// 所以按面并行——六个面天然独立。
+    pub fn set_all_meters(&mut self, faces: &[Vec<f32>]) {
+        use rayon::prelude::*;
+
+        assert_eq!(faces.len(), 6, "必须正好六个面");
+        let range = self.range;
+        let quantized: Vec<Vec<u16>> = faces
+            .par_iter()
+            .map(|data| data.iter().map(|&m| range.to_u16(m)).collect())
+            .collect();
+        for (face, data) in Face::ALL.iter().zip(&quantized) {
+            self.face_mut(*face).write_res(data);
+        }
+    }
+
+    /// 沿球面方向采样高度（米，相对海平面）。
+    ///
+    /// 用双线性插值，且把采样点夹到 `[0.5, res-0.5]`——只读真实像素，
+    /// 绝不读到还没填充的 halo，因此不需要先跑 `fill_halo`。
+    pub fn height_m(&self, dir: Vec3) -> f32 {
+        let (face, s, t) = face_st_from_dir(dir);
+        let res = self.res as f32;
+        // s = 2 * (x + 0.5) / res - 1  =>  像素坐标（中心在 .5）
+        let fx = ((s * 0.5 + 0.5) * res).clamp(0.5, res - 0.5);
+        let fy = ((t * 0.5 + 0.5) * res).clamp(0.5, res - 0.5);
+        let q = self.face(face).sample_bilinear(fx, fy);
+        self.range.to_meters(q.round().clamp(0.0, u16::MAX as f32) as u16)
+    }
+
+    /// 某方向上的地表点（世界坐标，米）。
+    #[inline]
+    pub fn surface_point(&self, dir: Vec3, planet_radius_m: f32) -> Vec3 {
+        dir.normalize_or_zero() * (planet_radius_m + self.height_m(dir))
     }
 }
 

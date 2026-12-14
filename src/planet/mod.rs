@@ -4,3 +4,4 @@ pub mod cube;
 pub mod height;
 pub mod mesh;
 pub mod noise;
+pub mod pick;

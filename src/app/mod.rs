@@ -104,6 +104,12 @@ impl ApplicationHandler for App {
                 session.redraw(&self.lang, &mut self.editor);
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if consumed {
+                    // 鼠标在界面上：不显示笔刷光标
+                    session.clear_cursor();
+                } else {
+                    session.set_cursor(position.x as f32, position.y as f32);
+                }
                 if !consumed && self.right_down {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
@@ -112,6 +118,9 @@ impl ApplicationHandler for App {
                     }
                 }
                 self.last_mouse = Some((position.x, position.y));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                session.clear_cursor();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;

@@ -35,7 +35,7 @@
   "action.reset_view": "重置视角",
 
   "status.ready": "就绪",
-  "status.stage": "M2 水系与 GPU 生成",
+  "status.stage": "M3 拾取与笔刷光标",
   "status.gen": "生成",
   "status.gpu": "GPU",
   "status.cpu": "CPU",
