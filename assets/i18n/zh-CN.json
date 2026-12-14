@@ -24,6 +24,7 @@
   "planet.sea_level": "海平面",
   "planet.resolution": "每面分辨率",
   "planet.display_res": "显示分辨率",
+  "planet.use_gpu": "GPU 生成",
   "planet.regenerate": "重新生成",
   "planet.seed": "随机种子",
 
@@ -34,7 +35,10 @@
   "action.reset_view": "重置视角",
 
   "status.ready": "就绪",
-  "status.stage": "M1 球体渲染",
+  "status.stage": "M2 水系与 GPU 生成",
+  "status.gen": "生成",
+  "status.gpu": "GPU",
+  "status.cpu": "CPU",
   "status.rendering": "渲染中",
   "status.picking": "拾取中",
   "status.fps": "帧率",

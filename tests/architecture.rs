@@ -183,51 +183,54 @@ fn main_stays_thin() {
 ///
 /// 面 0 曾经因为 `switch` 漏写 `case 0u` 而落到 `default`，用上了 -Z 面的基，
 /// 表现是球体右侧缺一块且发暗。这条测试就是那个 bug 的守门员。
+/// 目前两套着色器（渲染 + 生成）各自带一份基向量表，两份都必须对齐。
 #[test]
 fn shader_face_bases_match_rust() {
     use fantasy_planet_editor::planet::cube::Face;
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/shaders/planet.wgsl");
-    let src = std::fs::read_to_string(&path).expect("读取 planet.wgsl 失败");
+    for file in ["planet.wgsl", "terrain_gen.wgsl"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/shaders").join(file);
+        let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 {file} 失败: {e}"));
 
-    let start = src.find("fn face_basis").expect("找不到 face_basis");
-    let body = &src[start..];
-    let array = body.find("array<vec3<f32>, 18>").expect("找不到基向量数组");
-    let tail = &body[array..];
-    let end = tail.find(");").expect("基向量数组没有结尾");
+        let start = src.find("fn face_basis").expect("找不到 face_basis");
+        let body = &src[start..];
+        let array = body.find("array<vec3<f32>, 18>").expect("找不到基向量数组");
+        let tail = &body[array..];
+        let end = tail.find(");").expect("基向量数组没有结尾");
 
-    // 抓出数组里所有 `vec3<f32>(a, b, c)`
-    let mut numbers = Vec::new();
-    let mut rest = &tail[..end];
-    while let Some(at) = rest.find("vec3<f32>(") {
-        rest = &rest[at + "vec3<f32>(".len()..];
-        let close = rest.find(')').expect("vec3 没有闭合括号");
-        let tuple = &rest[..close];
-        let comps: Vec<f32> = tuple
-            .split(',')
-            .map(|s| {
-                s.trim()
-                    .trim_end_matches('f')
-                    .parse::<f32>()
-                    .expect("解析浮点失败")
-            })
-            .collect();
-        assert_eq!(comps.len(), 3, "vec3 分量数不对: {tuple}");
-        numbers.push(glam::Vec3::new(comps[0], comps[1], comps[2]));
-        rest = &rest[close..];
-    }
+        // 抓出数组里所有 `vec3<f32>(a, b, c)`
+        let mut numbers = Vec::new();
+        let mut rest = &tail[..end];
+        while let Some(at) = rest.find("vec3<f32>(") {
+            rest = &rest[at + "vec3<f32>(".len()..];
+            let close = rest.find(')').expect("vec3 没有闭合括号");
+            let tuple = &rest[..close];
+            let comps: Vec<f32> = tuple
+                .split(',')
+                .map(|s| {
+                    s.trim()
+                        .trim_end_matches('f')
+                        .parse::<f32>()
+                        .expect("解析浮点失败")
+                })
+                .collect();
+            assert_eq!(comps.len(), 3, "{file}: vec3 分量数不对: {tuple}");
+            numbers.push(glam::Vec3::new(comps[0], comps[1], comps[2]));
+            rest = &rest[close..];
+        }
 
-    assert_eq!(numbers.len(), 18, "基向量数量应为 18 个 vec3");
+        assert_eq!(numbers.len(), 18, "{file}: 基向量数量应为 18 个 vec3");
 
-    for (i, face) in Face::ALL.iter().enumerate() {
-        let (main, u, v) = face.basis();
-        let want = [main, u, v];
-        for (k, w) in want.iter().enumerate() {
-            let got = numbers[i * 3 + k];
-            assert!(
-                (got - *w).length() < 1e-6,
-                "{face:?} 第 {k} 个基向量在 WGSL 中为 {got:?}，Rust 中为 {w:?}（两者必须一致）"
-            );
+        for (i, face) in Face::ALL.iter().enumerate() {
+            let (main, u, v) = face.basis();
+            let want = [main, u, v];
+            for (k, w) in want.iter().enumerate() {
+                let got = numbers[i * 3 + k];
+                assert!(
+                    (got - *w).length() < 1e-6,
+                    "{file}: {face:?} 第 {k} 个基向量在 WGSL 中为 {got:?}，Rust 中为 {w:?}"
+                );
+            }
         }
     }
 }

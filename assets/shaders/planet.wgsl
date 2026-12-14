@@ -192,9 +192,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, rock, smoothstep01(0.30, 0.55, slope) * snow_t);
     }
 
-    // 极地海冰
-    let ice = smoothstep01(0.88, 0.97, lat);
-    color = mix(color, snow, ice * 0.9);
+    // 极地海冰：边缘用高度值扰动，避免出现一圈生硬的圆边
+    let lat_ice = abs(dir.y) + h * 0.00004;
+    let ice = smoothstep01(0.93, 0.985, lat_ice);
+    color = mix(color, snow, ice * 0.95);
 
     // --- 光照 ---
     let sun = normalize(u.sun_dir.xyz);
@@ -205,20 +206,92 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let wrapped = ndl * 0.85 + 0.15;
     let ambient = 0.06;
 
-    // 海面高光
-    let is_water = select(0.0, 1.0, alt < 0.0 && ice < 0.5);
-    let half_vec = normalize(sun + to_cam);
-    let spec = pow(max(dot(n, half_vec), 0.0), 220.0) * is_water * 0.45;
+    // 镜面反射由独立的水面层负责；海底若再算一次，会透过水面糊成一团白斑。
+    // 这里只保留大气边缘光。
 
     // 大气边缘光
     let fresnel = pow(1.0 - clamp(dot(n, to_cam), 0.0, 1.0), 3.5);
     let atmosphere = srgb_to_linear(vec3<f32>(0.35, 0.55, 0.95)) * fresnel * 0.35;
 
     var out = color * (ambient + wrapped);
-    out = out + vec3<f32>(spec) + atmosphere * max(ndl + 0.35, 0.0);
+    out = out + atmosphere * max(ndl + 0.35, 0.0);
 
     // 简易色调映射，避免过曝
     out = out / (out + vec3<f32>(1.0));
 
     return vec4<f32>(out, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// 水面：一个半径为 planet.x 的球壳（不做位移），半透明画在海底之上。
+// 陆地因为高于海平面，会把水壳挡在深度测试后面，所以只在海洋里可见。
+// ---------------------------------------------------------------------------
+
+/// 水面顶点：与地形共用网格，但不采样高度。
+@vertex
+fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+    let n = u32(u.grid.x);
+    let w = n + 1u;
+    let gx = vi % w;
+    let gy = vi / w;
+
+    let uv = vec2<f32>(f32(gx) / f32(n), f32(gy) / f32(n));
+    let st = uv * 2.0 - 1.0;
+
+    let dir = dir_from_face(inst, st.x, st.y);
+    let pos = dir * (u.planet.x + u.planet.y);
+
+    var out: VsOut;
+    out.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    out.uv = uv;
+    out.world = pos;
+    out.face = inst;
+    return out;
+}
+
+@fragment
+fn fs_water(in: VsOut) -> @location(0) vec4<f32> {
+    let st = in.uv * 2.0 - 1.0;
+    let dir = dir_from_face(in.face, st.x, st.y);
+    let sun = normalize(u.sun_dir.xyz);
+    let to_cam = normalize(u.camera_pos.xyz - in.world);
+
+    // 水色由真实水深决定：高度图已相对海平面，负值即水下深度。
+    // 这样远洋是深蓝、大陆架是青绿，海底的噪声纹理不会透上来。
+    let h = sample_height(in.face, in.uv);
+    let depth = clamp(-h / 4200.0, 0.0, 1.0);
+    let shallow = srgb_to_linear(vec3<f32>(0.13, 0.47, 0.60));
+    let mid_ocean = srgb_to_linear(vec3<f32>(0.04, 0.20, 0.39));
+    let deep = srgb_to_linear(vec3<f32>(0.012, 0.06, 0.16));
+
+    let n = dir;
+    let ndl = max(dot(n, sun), 0.0);
+    let fresnel = pow(1.0 - clamp(dot(n, to_cam), 0.0, 1.0), 4.0);
+
+    var col = mix(shallow, mid_ocean, smoothstep01(0.0, 0.35, depth));
+    col = mix(col, deep, smoothstep01(0.35, 1.0, depth));
+
+    // 天空反射：掠射角偏亮，形成行星边缘的蓝色环
+    let sky = srgb_to_linear(vec3<f32>(0.34, 0.55, 0.78));
+    col = mix(col, sky, fresnel * 0.55);
+    col = col * (0.22 + 0.85 * ndl);
+
+    // 太阳镜面反射：高次方，只有一个亮点而不是一团白斑
+    let half_vec = normalize(sun + to_cam);
+    let spec = pow(max(dot(n, half_vec), 0.0), 4000.0) * 0.55;
+    col = col + vec3<f32>(spec);
+
+    col = col / (col + vec3<f32>(1.0));
+
+    // 浅水透出海底，深水接近不透明；掠射角更不透明
+    var alpha = mix(0.70, 0.97, smoothstep01(0.0, 0.25, depth));
+    alpha = mix(alpha, 0.995, fresnel);
+
+    // 极地海冰（边缘用高度扰动，避免生硬的圆边）
+    let lat_ice = abs(dir.y) + h * 0.00004;
+    let ice = smoothstep01(0.93, 0.985, lat_ice);
+    col = mix(col, srgb_to_linear(vec3<f32>(0.93, 0.95, 0.98)) * (0.35 + 0.70 * ndl), ice);
+    alpha = mix(alpha, 1.0, ice);
+
+    return vec4<f32>(col, alpha);
 }

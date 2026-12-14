@@ -30,6 +30,17 @@ pub fn vertex_count(n: u32) -> u32 {
     (n + 1) * (n + 1)
 }
 
+/// 根据高度图分辨率选择网格四边形数（单面）。
+///
+/// 高度图每个 texel 对应 `res` 分之一的面积，网格太粗会把山脊抹平成"团块"，
+/// 太细则顶点着色器采样与索引缓冲都浪费。经验值是 **2 texel / quad**，
+/// 也就是 `quads = res / 2`；上限 512（8192² 时顶点已足够，细节靠法线补）。
+/// 结果对齐到 8 的倍数，便于后续分块处理。
+pub fn grid_quads_for(face_res: u32) -> u32 {
+    let q = (face_res / 2).clamp(64, 512);
+    (q / 8) * 8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +105,22 @@ mod tests {
                     "{face:?} 第 {k} 个三角形朝内（outward={outward}），会被背面剔除"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn grid_quads_follow_texture_resolution() {
+        // 2 texel / quad
+        assert_eq!(grid_quads_for(512), 256);
+        assert_eq!(grid_quads_for(1024), 512);
+        // 上下限
+        assert_eq!(grid_quads_for(16), 64);
+        assert_eq!(grid_quads_for(8192), 512);
+        // 始终 8 的倍数且不超过 512
+        for res in [256u32, 384, 512, 768, 1024, 2048] {
+            let q = grid_quads_for(res);
+            assert_eq!(q % 8, 0, "res={res} quads={q}");
+            assert!((64..=512).contains(&q));
         }
     }
 

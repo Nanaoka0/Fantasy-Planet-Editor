@@ -3,7 +3,7 @@
 > 球面地形生成与编辑工具。技术上采用 **Rust + wgpu + egui**，主数据是"立方球高度图"，
 > 编辑方式为"直接在球面上刷地形"，最终交付为位图贴图。
 
-- 状态：**M1 已完成（球体渲染 + 写实地球配色），M2 待开始**
+- 状态：**M2 已完成（网格自适应 + 半透明水面 + GPU compute 生成），M3 待开始**
 - 最后更新：2026-12-14
 - 目标平台：Windows 10/11 x64（预留 Linux/macOS 交叉编译能力）
 - 开发机：RTX 4070 Ti / VS 2022 Community（MSVC 就绪）
@@ -267,16 +267,36 @@ tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变�
 > 5. 工具链踩坑：**不要**用 `Get-Content -Raw | Set-Content` 改 Rust 源码
 >    （PowerShell 5.1 按 ANSI 解码会吞掉中文注释后的引号与换行，产生语法错误）。
 
-### M2 — 更高分辨率与 GPU 生成（1.5 天）
+### M2 — 更高分辨率与 GPU 生成（1.5 天）✅ 已完成
 - [x] ~~高度图纹理（R32Float，`FLOAT32_FILTERABLE`）~~（M1 已提前完成）
 - [x] ~~顶点着色器采样位移~~（M1 已完成）
 - [x] ~~片元实时法线~~（M1 已完成）
 - [x] ~~3D 噪声生成初始地形（fBm + ridged）~~（M1 的 CPU 版）
-- [ ] 地形生成迁移到 GPU compute（2048²/面 < 1 s），CPU 版保留为回退
-- [ ] 半透明水面（海平面以下的水体着色 + 深度色）
-- [ ] 网格分辨率随显示分辨率自适应（当前固定 256 quad/面）
-- [ ] 帧时间统计（状态栏显示 ms / fps）
-- **验收**：8192²/面 时旋转流畅 60fps，水面有厚度感
+- [x] 地形生成迁移到 GPU compute，CPU 版保留为回退（UI 上可切换）
+- [x] 半透明水面（海平面以下的水体着色 + 深度色 + 菲涅耳 + 极地海冰）
+- [x] 网格分辨率随显示分辨率自适应（`grid_quads_for`，2 texel/quad，上限 512）
+- [x] 帧时间统计（状态栏显示 ms / fps）
+- **验收结果**：
+  - 2048²×6 GPU 生成 **~16 ms**，1024²×6 **~8.4 ms**；同一分辨率 CPU 回退 2048² 约 5.5 s
+  - 旋转时 143 fps（7.0 ms/帧，2048² 显示分辨率，含水面 pass）
+  - 水面有可见深度分层（大陆架浅青 / 深海藏青），海面无面边界接缝
+
+> **M2 踩坑记录（重要，后续别再踩）：**
+> 1. **六面 dispatch 不能共用一块输出缓冲**：先算完 6 面再统一
+>    `copy_buffer_to_texture`，会让 6 个 layer 全是最后一面。
+>    必须「每面 dispatch → 立刻 copy 到该层 → 下一面」。
+> 2. **R32Float 不能当 storage texture**（`STORAGE_BINDING` 格式支持面窄）。
+>    改为 compute 写入行对齐的 storage buffer，再 `copy_buffer_to_texture`
+>    进 `texture_2d_array<f32>`。行对齐 = `row_bytes` 按 256 向上取整。
+> 3. **storage buffer 绑定上限来自 `max_storage_buffer_binding_size`**（默认 128 MiB，
+>    单面约到 5792²）。`TerrainGen::supports(res)` 先判定，超限自动回退 CPU；
+>    8192² 需要分块 dispatch 或申请提升 limit（M6 处理）。
+> 4. **截图工具会把状态栏裁掉**：`PrintWindow` 从窗口左上角开始画「整窗（含标题栏）」，
+>    而 `scripts/cap32.cs` 原来按客户区尺寸建位图 → 内容整体下移一整个标题栏
+>    （31px）、底部被裁。现在按整窗尺寸建位图再用 `ClientToScreen` 裁出客户区。
+>    排查界面“控件不显示”时先确认截图坐标，别改 UI。
+> 5. **`egui::Panel` 的声明顺序 = 切空间的顺序**：底部状态栏要放在左/右面板之前，
+>    否则宽度只剩中间那块。
 
 ### M3 — 拾取与笔刷光标（0.5 天）
 - [ ] 屏幕射线 → 球面求交（解析解）

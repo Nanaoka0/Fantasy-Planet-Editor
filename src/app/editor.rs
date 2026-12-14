@@ -59,6 +59,14 @@ pub struct Editor {
     /// 最终导出分辨率（M5 才真正用到）。
     pub export_res: u32,
     pub seed: u32,
+    /// 是否优先用 GPU compute 生成地形；设备/分辨率不支持时自动回退 CPU。
+    pub use_gpu: bool,
+    /// 最近一次生成耗时（毫秒），由会话写入，供状态栏显示。
+    pub gen_ms: Option<f32>,
+    /// 最近一次生成是否真的走了 GPU。
+    pub gen_on_gpu: bool,
+    /// 最近一帧的耗时（毫秒，指数滑动平均），由会话写入。
+    pub frame_ms: f32,
     /// 请求重新生成地形（每帧开头消费）。
     pub regenerate: bool,
     /// 请求重置视角。
@@ -72,9 +80,13 @@ impl Default for Editor {
             brush: Brush::default(),
             planet_radius_m: DEFAULT_PLANET_RADIUS_M,
             sea_level_m: 0.0,
-            display_res: 512,
+            display_res: 2048,
             export_res: DEFAULT_FACE_RES,
             seed: 2026,
+            use_gpu: true,
+            gen_ms: None,
+            gen_on_gpu: false,
+            frame_ms: 0.0,
             regenerate: false,
             reset_view: false,
         }
@@ -99,7 +111,7 @@ mod tests {
     #[test]
     fn default_editor_is_consistent() {
         let e = Editor::default();
-        assert_eq!(e.display_res, 512);
+        assert_eq!(e.display_res, 2048);
         assert_eq!(e.export_res, DEFAULT_FACE_RES);
         assert_eq!(e.planet_radius_m, DEFAULT_PLANET_RADIUS_M);
     }

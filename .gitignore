@@ -13,7 +13,7 @@ test.txt
 tree.txt
 b.txt
 shot*.png
-crop.png
+crop*.png
 
 # 编辑器/系统
 .vscode/

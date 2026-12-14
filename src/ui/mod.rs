@@ -28,6 +28,64 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         });
     });
 
+    // 注意：面板的顺序 = 从父 Ui 里切空间的顺序。底部状态栏先声明，
+    // 才能拿到整行满宽；若放在左/右面板之后，宽度只剩中间那一块。
+    egui::Panel::bottom("status")
+        .exact_size(28.0)
+        .show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} · {}",
+                    lang.t("status.ready"),
+                    lang.t("status.stage")
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "{}: {:.0} km",
+                    lang.t("planet.radius"),
+                    editor.planet_radius_m / 1000.0
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "{}: {}² × 6（目标 {}²）",
+                    lang.t("planet.resolution"),
+                    editor.display_res,
+                    editor.export_res
+                ));
+                ui.separator();
+                let gen_text = match editor.gen_ms {
+                    Some(ms) => format!(
+                        "{}: {:.0} ms ({})",
+                        lang.t("status.gen"),
+                        ms,
+                        if editor.gen_on_gpu {
+                            lang.t("status.gpu")
+                        } else {
+                            lang.t("status.cpu")
+                        }
+                    ),
+                    None => format!("{}: -", lang.t("status.gen")),
+                };
+                ui.label(gen_text);
+                ui.separator();
+                let fps = if editor.frame_ms > 0.0 {
+                    1000.0 / editor.frame_ms
+                } else {
+                    0.0
+                };
+                ui.label(format!(
+                    "{}: {:.0} ({:.1} ms)",
+                    lang.t("status.fps"),
+                    fps,
+                    editor.frame_ms
+                ));
+                ui.separator();
+                ui.label(lang.t("hint.right_drag"));
+                ui.separator();
+                ui.label(lang.t("hint.scroll_size"));
+            });
+        });
+
     egui::Panel::left("tools").show(root, |ui| {
         ui.heading(lang.t("panel.tools"));
         ui.add_space(4.0);
@@ -72,7 +130,7 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         egui::ComboBox::from_id_salt("display_res")
             .selected_text(format!("{}²", editor.display_res))
             .show_ui(ui, |ui| {
-                for res in [256u32, 384, 512, 768, 1024] {
+                for res in [256u32, 384, 512, 768, 1024, 2048] {
                     if ui
                         .selectable_value(&mut editor.display_res, res, format!("{res}²"))
                         .changed()
@@ -82,39 +140,19 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                 }
             });
 
+        if ui
+            .checkbox(&mut editor.use_gpu, lang.t("planet.use_gpu"))
+            .changed()
+        {
+            editor.regenerate = true;
+        }
+
         ui.label(lang.t("planet.seed"));
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut editor.seed).speed(1.0));
             if ui.button(lang.t("planet.regenerate")).clicked() {
                 editor.regenerate = true;
             }
-        });
-    });
-
-    egui::Panel::bottom("status").show(root, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "{} · {}",
-                lang.t("status.ready"),
-                lang.t("status.stage")
-            ));
-            ui.separator();
-            ui.label(format!(
-                "{}: {:.0} km",
-                lang.t("planet.radius"),
-                editor.planet_radius_m / 1000.0
-            ));
-            ui.separator();
-            ui.label(format!(
-                "{}: {}² × 6（目标 {}²）",
-                lang.t("planet.resolution"),
-                editor.display_res,
-                editor.export_res
-            ));
-            ui.separator();
-            ui.label(lang.t("hint.right_drag"));
-            ui.separator();
-            ui.label(lang.t("hint.scroll_size"));
         });
     });
 }

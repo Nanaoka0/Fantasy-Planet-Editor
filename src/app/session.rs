@@ -11,6 +11,7 @@ use crate::gen::terrain::generate_faces;
 use crate::i18n::Lang;
 use crate::render::camera::OrbitCamera;
 use crate::render::planet_renderer::PlanetRenderer;
+use crate::render::terrain_gen::TerrainGen;
 use crate::ui;
 
 use winit::window::Window;
@@ -27,11 +28,15 @@ pub struct Session {
     egui_renderer: egui_wgpu::Renderer,
     pub camera: OrbitCamera,
     pub planet: PlanetRenderer,
+    /// GPU 地形生成器。设备创建失败时为 `None`，此时走 CPU 回退。
+    terrain_gen: Option<TerrainGen>,
+    /// 上一帧结束时刻，用于帧时间统计。
+    last_frame_at: Option<Instant>,
 }
 
 impl Session {
     /// 创建窗口上的 GPU 会话。
-    pub fn new(window: Arc<Window>, egui_ctx: egui::Context, editor: &Editor) -> Self {
+    pub fn new(window: Arc<Window>, egui_ctx: egui::Context, editor: &mut Editor) -> Self {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -87,22 +92,14 @@ impl Session {
         let egui_renderer =
             egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
 
-        let mut planet = PlanetRenderer::new(&device, config.format, width, height);
-
-        let started = Instant::now();
-        let faces = generate_faces(editor.display_res, &editor.terrain_params());
-        planet.upload(&device, &queue, editor.display_res, &faces);
-        println!(
-            "[gen] {}² × 6 用时 {:.2?}",
-            editor.display_res,
-            started.elapsed()
-        );
+        let planet = PlanetRenderer::new(&device, config.format, width, height);
+        let terrain_gen = TerrainGen::new(&device);
 
         let mut camera = OrbitCamera::default();
         camera.planet_radius = editor.planet_radius_m;
         camera.distance = editor.planet_radius_m * 3.2;
 
-        Self {
+        let mut session = Self {
             window,
             surface,
             device,
@@ -113,7 +110,14 @@ impl Session {
             egui_renderer,
             camera,
             planet,
-        }
+            terrain_gen: Some(terrain_gen),
+            last_frame_at: None,
+        };
+
+        // 初始地形：走同一条 regenerate 路径（GPU 优先，失败自动回退 CPU）。
+        session.regenerate(editor);
+
+        session
     }
 
     pub fn window(&self) -> &Window {
@@ -135,16 +139,49 @@ impl Session {
         self.planet.resize(&self.device, width, height);
     }
 
-    /// 消费编辑器的"待重新生成"标记。
-    pub fn regenerate(&mut self, editor: &Editor) {
+    /// 消费编辑器的"待重新生成"标记：GPU compute 优先，任何一步不支持就回退 CPU。
+    pub fn regenerate(&mut self, editor: &mut Editor) {
+        let res = editor.display_res;
+        let params = editor.terrain_params();
         let started = Instant::now();
-        let faces = generate_faces(editor.display_res, &editor.terrain_params());
-        self.planet
-            .upload(&self.device, &self.queue, editor.display_res, &faces);
+
+        let device = &self.device;
+        let queue = &self.queue;
+        self.planet.ensure_height(device, res);
+
+        let gpu_ready = editor.use_gpu && self.terrain_gen.as_ref().is_some_and(|g| g.supports(res));
+
+        if gpu_ready {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("terrain-gen-encoder"),
+            });
+            self.terrain_gen
+                .as_mut()
+                .expect("gpu_ready 为真时必然存在生成器")
+                .generate(
+                    device,
+                    queue,
+                    &mut encoder,
+                    self.planet.height_texture(),
+                    res,
+                    &params,
+                );
+            queue.submit(Some(encoder.finish()));
+            // 等 GPU 真正写完：既给出真实耗时，也保证本帧渲染能读到新地形。
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        } else {
+            let faces = generate_faces(res, &params);
+            self.planet.upload(device, queue, res, &faces);
+        }
+
+        editor.gen_on_gpu = gpu_ready;
+        editor.gen_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+
         println!(
-            "[gen] {}² × 6 用时 {:.2?}",
-            editor.display_res,
-            started.elapsed()
+            "[gen] {}² × 6 用时 {:.1} ms（{}）",
+            res,
+            editor.gen_ms.unwrap(),
+            if gpu_ready { "GPU" } else { "CPU" }
         );
     }
 
@@ -157,6 +194,21 @@ impl Session {
 
     /// 绘制一帧：星球 + 界面。
     pub fn redraw(&mut self, lang: &Lang, editor: &mut Editor) {
+        // 帧时间：指数滑动平均，避免状态栏数字乱跳。
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame_at {
+            let ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+            // 窗口被遮挡/最小化时会出现几百毫秒的空档，直接忽略。
+            if ms < 500.0 {
+                editor.frame_ms = if editor.frame_ms > 0.0 {
+                    editor.frame_ms * 0.9 + ms * 0.1
+                } else {
+                    ms
+                };
+            }
+        }
+        self.last_frame_at = Some(now);
+
         if std::mem::take(&mut editor.regenerate) {
             self.regenerate(editor);
         }

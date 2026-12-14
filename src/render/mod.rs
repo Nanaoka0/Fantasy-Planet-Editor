@@ -5,3 +5,5 @@
 
 pub mod camera;
 pub mod planet_renderer;
+pub mod terrain_gen;
+

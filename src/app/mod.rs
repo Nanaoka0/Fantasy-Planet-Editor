@@ -72,7 +72,11 @@ impl ApplicationHandler for App {
 
         let window = Arc::new(event_loop.create_window(attrs).expect("创建窗口失败"));
 
-        self.session = Some(Session::new(window, self.egui_ctx.clone(), &self.editor));
+        self.session = Some(Session::new(
+            window,
+            self.egui_ctx.clone(),
+            &mut self.editor,
+        ));
     }
 
     fn window_event(

@@ -11,11 +11,9 @@ use crate::render::camera::OrbitCamera;
 /// 深度缓冲格式。
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// 每个面的网格四边形数（单边）。
-///
-/// 顶点数 `(n+1)²`，索引数 `n² * 6`。单面 `n = 256` 时索引约 39 万，
-/// 六个面约 236 万，索引缓冲约 9.4 MB，完全可以常驻。
-pub const GRID_QUADS: u32 = 256;
+/// 每面默认网格四边形数（单边）。真正的值由 `grid_quads_for(display_res)` 决定，
+/// 显示分辨率变化时会重建索引缓冲。
+pub const DEFAULT_GRID_QUADS: u32 = 256;
 
 /// 高度纹理格式。`R32Float` 需要 `FLOAT32_FILTERABLE` 特性才能线性过滤。
 const HEIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -36,6 +34,7 @@ struct Uniforms {
 /// 星球渲染器持有的全部 GPU 资源。
 pub struct PlanetRenderer {
     pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     uniform_buf: wgpu::Buffer,
@@ -131,20 +130,12 @@ impl PlanetRenderer {
 
         let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("planet-indices"),
-            size: (index_count(GRID_QUADS) * 4) as u64,
+            size: (index_count(DEFAULT_GRID_QUADS) * 4) as u64,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
         // 直接用映射内存写索引，避免再拷贝一次。
-        {
-            let indices = crate::planet::mesh::grid_indices(GRID_QUADS);
-            let mut view = index_buf
-                .slice(..)
-                .get_mapped_range_mut()
-                .expect("索引缓冲映射失败");
-            view.copy_from_slice(bytemuck::cast_slice(&indices));
-        }
-        index_buf.unmap();
+        write_indices(&index_buf, DEFAULT_GRID_QUADS);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("planet-pipeline-layout"),
@@ -152,62 +143,46 @@ impl PlanetRenderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("planet-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                // 六个面绕序一致（u × v = 外法线），所以可以全局开启背面剔除。
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        // 地形：不透明，写深度。
+        let pipeline = create_pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            format,
+            "planet-pipeline",
+            ("vs_main", "fs_main"),
+            false,
+            Some(wgpu::BlendState::REPLACE),
+        );
+
+        // 水面：半透明球壳，不写深度（只挡在海底前面做混色）。
+        let water_pipeline = create_pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            format,
+            "water-pipeline",
+            ("vs_water", "fs_water"),
+            false,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
 
         let depth_view = create_depth_view(device, width, height);
 
         Self {
             pipeline,
+            water_pipeline,
             bind_group_layout,
             bind_group,
             uniform_buf,
             index_buf,
-            index_count: index_count(GRID_QUADS),
+            index_count: index_count(DEFAULT_GRID_QUADS),
             height_tex,
             height_view,
             sampler,
             depth_view,
             height_res: 1,
-            grid_quads: GRID_QUADS,
+            grid_quads: DEFAULT_GRID_QUADS,
         }
     }
 
@@ -221,6 +196,50 @@ impl PlanetRenderer {
         self.depth_view = create_depth_view(device, width, height);
     }
 
+    /// 保证高度纹理与该分辨率匹配（必要时重建纹理、bind group、索引缓冲）。
+    ///
+    /// GPU 生成路径在 dispatch 之前调用；CPU 路径由 `upload` 间接调用。
+    pub fn ensure_height(&mut self, device: &wgpu::Device, res: u32) {
+        if res == self.height_res {
+            return;
+        }
+
+        self.height_tex = create_height_texture(device, res);
+        self.height_view = self.height_tex.create_view(&array_view_descriptor());
+        self.bind_group = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buf,
+            &self.height_view,
+            &self.sampler,
+        );
+        self.height_res = res;
+
+        // 网格密度跟着高度图分辨率走：分辨率升高时山脊才不会被抹平。
+        let quads = crate::planet::mesh::grid_quads_for(res);
+        if quads != self.grid_quads {
+            self.index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("planet-indices"),
+                size: (index_count(quads) * 4) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+            write_indices(&self.index_buf, quads);
+            self.index_count = index_count(quads);
+            self.grid_quads = quads;
+        }
+    }
+
+    /// 高度纹理本身（GPU 生成的目标）。调用前应先 `ensure_height`。
+    pub fn height_texture(&self) -> &wgpu::Texture {
+        &self.height_tex
+    }
+
+    /// 当前高度图分辨率。
+    pub fn height_res(&self) -> u32 {
+        self.height_res
+    }
+
     /// 上传六张高度图（米，已相对海平面）。分辨率变化时会重建纹理。
     pub fn upload(
         &mut self,
@@ -232,18 +251,7 @@ impl PlanetRenderer {
         assert_eq!(faces.len(), 6, "必须正好六个面");
         assert!(res > 0);
 
-        if res != self.height_res {
-            self.height_tex = create_height_texture(device, res);
-            self.height_view = self.height_tex.create_view(&array_view_descriptor());
-            self.bind_group = make_bind_group(
-                device,
-                &self.bind_group_layout,
-                &self.uniform_buf,
-                &self.height_view,
-                &self.sampler,
-            );
-            self.height_res = res;
-        }
+        self.ensure_height(device, res);
 
         // `write_texture` 要求每行字节数 256 对齐，所以按需填充行尾。
         let row_bytes = res as usize * 4;
@@ -307,11 +315,15 @@ impl PlanetRenderer {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    /// 在已有的渲染通道里画星球（六面实例化，一次 draw）。
+    /// 在已有的渲染通道里画星球（六面实例化，一次 draw）+ 水面。
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+
+        pass.set_pipeline(&self.pipeline);
+        pass.draw_indexed(0..self.index_count, 0, 0..6);
+
+        pass.set_pipeline(&self.water_pipeline);
         pass.draw_indexed(0..self.index_count, 0, 0..6);
     }
 }
@@ -319,6 +331,71 @@ impl PlanetRenderer {
 #[inline]
 fn index_count(n: u32) -> u32 {
     n * n * 6
+}
+
+/// 把 `n × n` 网格的索引写进一个 `mapped_at_creation` 的缓冲，然后解除映射。
+fn write_indices(buffer: &wgpu::Buffer, n: u32) {
+    let indices = crate::planet::mesh::grid_indices(n);
+    let mut view = buffer
+        .slice(..)
+        .get_mapped_range_mut()
+        .expect("索引缓冲映射失败");
+    view.copy_from_slice(bytemuck::cast_slice(&indices));
+    drop(view);
+    buffer.unmap();
+}
+
+/// 建一条星球/水面管线：两者只有入口点、混合与写深度不同。
+fn create_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    label: &str,
+    entries: (&str, &str),
+    depth_write: bool,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(entries.0),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            // 六个面绕序一致（u × v = 外法线），所以可以全局开启背面剔除。
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entries.1),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn array_view_descriptor() -> wgpu::TextureViewDescriptor<'static> {
