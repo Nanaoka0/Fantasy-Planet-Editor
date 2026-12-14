@@ -3,7 +3,7 @@
 > 球面地形生成与编辑工具。技术上采用 **Rust + wgpu + egui**，主数据是"立方球高度图"，
 > 编辑方式为"直接在球面上刷地形"，最终交付为位图贴图。
 
-- 状态：**M3 已完成（拾取 + 贴地笔刷光标），M4 待开始**
+- 状态：**M4 已完成（真笔刷 + 脏矩形上传 + 笔画撤销）**，下一步 M5 导出
 - 最后更新：2026-12-14
 - 目标平台：Windows 10/11 x64（预留 Linux/macOS 交叉编译能力）
 - 开发机：RTX 4070 Ti / VS 2022 Community（MSVC 就绪）
@@ -195,7 +195,11 @@ src/
 │   ├── pick.rs          射线 ↔ 位移球面求交、贴地圆环方向
 │   └── noise.rs         3D Perlin / fBm / ridged / domain warp
 ├── gen/terrain.rs       CPU 地形合成（rayon 并行）
-├── edit/brush.rs        球面衰减、slerp、dab 补间
+├── edit/
+│   ├── brush.rs         球面衰减、slerp、dab 补间
+│   ├── tool.rs          工具枚举（领域层，apply 与 UI 共用）
+│   ├── apply.rs         落笔算子：球冠筛面 + 逐 texel 球面角衰减 + 脏矩形
+│   └── undo.rs          笔画级撤销 / 重做（64×64 tile 快照）
 └── render/
     ├── camera.rs        轨道相机（含 NDC → 世界射线）
     ├── cursor.rs        贴地笔刷圆环（逐顶点贴地）
@@ -205,7 +209,6 @@ assets/shaders/
 ├── planet.wgsl          渲染着色器（地形 + 水面）
 ├── terrain_gen.wgsl     compute：地形生成
 ├── cursor.wgsl          笔刷光标
-├── brush.wgsl           compute：笔刷算子（M4）
 └── export.wgsl          compute：经纬图/贴图烘焙（M5）
 tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变胖、WGSL↔Rust 基向量
 ```
@@ -327,17 +330,50 @@ tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变�
 > 5. 自动化截图时真人手会挪走鼠标 → 加 `FPE_CURSOR="x,y"`（仅 debug）钉住虚拟光标，
 >    并把 `PrintWindow` 改成「整窗位图 + `ClientToScreen` 裁剪」，否则底部 31px 会被裁掉。
 
-### M4 — 编辑工具（3 天，核心）
-- [ ] `brush.rs`：球面衰减、dab 间距插值、脏矩形
-- [ ] Raise / Lower（Shift 反向）
-- [ ] Smooth（局部可分离卷积，跨 halo）
-- [ ] Flatten（首点锁定目标高度 + 目标面指示）
-- [ ] Slope（大圆路径线性插值）
-- [ ] Canyon（沿笔画下切，带边缘锐化）
-- [ ] 脏矩形局部上传（`write_texture` 子区域）+ 增量法线
-- [ ] 笔画级撤销 / 重做（64×64 tile 快照，环形缓冲）
-- [ ] UI：笔刷半径（米）、强度、硬度、工具选择
-- **验收**：快速拖动不出断点；跨接缝连续；连续刷 5 分钟不崩、不掉帧
+### M4 — 编辑工具（3 天，核心）✅ 已完成（M4-4a 范围）
+- [x] `edit/brush.rs`：球面衰减 `falloff`、`slerp`、dab 间距插值
+- [x] `edit/apply.rs`：落笔算子（球冠筛面 → 面内包围盒 → 逐 texel 球面角）
+- [x] Raise / Lower
+- [x] Smooth（3×3 加权邻域，包围盒外扩 1 格快照保证读的是「改之前」）
+- [x] Flatten（不松手时目标高度锁定在起笔处）
+- [x] Slope（沿起笔切向线性插值）
+- [x] Canyon（`w^0.35` 下切，边缘更陡、底部更平）
+- [x] 脏矩形局部上传（`PlanetRenderer::upload_region` → `queue.write_texture` 子区域）
+- [x] 笔画级撤销 / 重做（64×64 tile 快照 + 256 MB 预算裁剪 + Ctrl+Z / Ctrl+Y）
+- [x] UI：笔刷半径（米）、强度、硬度、工具选择、撤销/重做按钮（不可用时置灰）
+- [ ] River 工具（走矢量折线，M5）
+- [ ] Shift 反向、压平目标高度圆盘指示（打磨项，M7）
+- **验收结果**：
+  - 自动化复验（`FPE_CURSOR` 钉住光标 + `FPE_PAINT` 自动按压）：
+    - 基线 `海拔: -79 m` → 按住 1.2 s 后 `海拔: +145 m`（≈187 m/s，与强度 200 m/s 的衰减一致）
+    - 撤销后回到 `海拔: -79 m`，高度场逐字节还原
+    - `FPE_VERIFY=1` 把高度纹理整张读回与 CPU 比对，**最大偏差 0.1538 m**
+      = 量化半步（±11000 m / 65535 的一半），说明脏矩形写到了完全正确的位置
+  - 16 个新单测（`edit::apply` 10 + `edit::undo` 6），全量 **104 passed**
+  - 跨接缝：`brush_is_continuous_across_face_seam` 在 +X/+Z 公共边上落笔，
+    两面同时变脏且接缝两侧高度差 < 8 m（笔刷作用的量化误差内）
+
+> **M4 踩坑记录：**
+> 1. **包围盒上界写错成 `bbox.1` 会让整笔静默失效**：`for x in bbox.0..bbox.1`
+>    （`.1` 是 `y0`）在纵向偏移后得到 `57..57`，循环一次都不跑，脏矩形为空、
+>    看上去像「笔刷没接上」。定位方法是打印 `bbox` 与 `visits`，
+>    而不是盯着渲染结果猜。
+> 2. **`HeightField::new` 的初值是 `u16` 的 0，也就是 -11000 m**。
+>    测试里断言「抬高 100 m」前必须先铺 0 m 基线，否则读到 -10899 m 会误判成没生效。
+> 3. **撤销快照必须发生在写入之前，而且只能由 `apply_dab_recorded` 内部做**：
+>    调用方拿到的脏矩形是「已经改过」的范围，晚一步快照就是把新值当旧值存，
+>    撤销会还原成刷完的样子。
+> 4. **自动截图的光标必须每帧覆盖**。原来只在 `cursor_px.is_none()` 时用
+>    `FPE_CURSOR`，真人/脚本的 `CursorMoved` 会把它顶掉，出现「笔刷在 A 点、
+>    状态栏读 B 点」的假故障；此外 `shoot.ps1` 会把窗口 resize 成 `-WinW/-WinH`，
+>    若与初始客户区尺寸不一致，钉住的像素会落到另一个地形点——复验时两者要一致。
+> 5. **`map_async` 报 "Buffer ... is invalid" 通常不是这个缓冲的问题**：
+>    设备在此之前已经进入错误态（例如 surface validation 失败），
+>    要先看更早的 validation 输出。
+> 6. 笔刷故意放在 CPU（`edit/apply.rs`）而不是 compute shader：一次 dab 只有
+>    几百到几万 texel，CPU 算完直接 `write_texture` 几十 KB 的脏矩形，
+>    比「GPU 改、CPU 再同步回来给拾取/撤销用」简单得多；真正贵的是 8192² 的
+>    整张上传，而这条路径已经不变量级了。
 
 ### M5 — 导出（1 天）
 - [ ] 16-bit PNG（6 面独立）
@@ -434,6 +470,23 @@ compute shader：每个输出像素反算 `dir`，采样 6 面高度/材质纹�
 
 ---
 
+## 8.6 自动化调试开关（仅 debug 构建）
+
+截图脚本 `scripts\shoot.ps1` 没法真的按住鼠标，所以渲染循环里留了几个环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `FPE_CURSOR="x,y"` | 每帧把光标钉在客户区像素 `(x,y)`，忽略真实鼠标 |
+| `FPE_PAINT="毫秒"` | 启动后假装按住左键这么久（走完整的 dab → 脏矩形上传路径） |
+| `FPE_UNDO=1` | 配合 `FPE_PAINT`，松手 400 ms 后自动撤销一笔 |
+| `FPE_VERIFY=1` | 每笔/每次撤销后把高度纹理整张读回，打印与 CPU 的最大偏差 |
+
+> 复验截图时 `-WinW/-WinH` 必须等于窗口初始客户区（1440×900），
+> 否则 `FPE_CURSOR` 钉住的像素会落到另一个地形点上，前后对比全是假的。
+> 日志在 `run.out`（stdout）/ `run.err`（stderr）。
+
+---
+
 ## 9. 风险与对策
 
 | 风险 | 影响 | 对策 |
@@ -459,9 +512,17 @@ compute shader：每个输出像素反算 `dir`，采样 6 面高度/材质纹�
 - [x] UI 双语架构，先挂中文语言包
 - [x] 使用 winget 安装 rustup（MSVC 工具链）
 
+M4 追加（2026-12-14）：
+
+- [x] 笔刷在 CPU 落笔（`edit::apply`），只把脏矩形 `write_texture` 上 GPU：
+      拾取、光标、撤销都读同一份 CPU 权威数据，不需要每帧同步
+- [x] 撤销粒度 64×64 tile、整笔入栈、按 256 MB 字节预算裁剪
+      （取代原来看起来更简单的「固定 50 笔深度」）
+- [x] 强度语义统一为「每秒」：抬升/降低/峡谷是米/秒，平滑/压平/坡度是归一化/秒，
+      dab 之间按行进距离摊平，所以手感与帧率、拖动速度无关
+
 待后续决定（不阻塞 M0–M2）：
 
 - [ ] 是否额外导出立方图 6 面（当前计划只做经纬图）
-- [ ] 撤销历史深度上限（默认 50 笔）
 - [ ] 是否保存自动生成的随机种子到工程文件（默认保存）
 

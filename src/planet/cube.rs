@@ -134,19 +134,29 @@ pub fn face_st_from_dir(dir: Vec3) -> (Face, f32, f32) {
         Face::Nz
     };
 
+    let (s, t) = face_st_on(face, dir);
+    (face, s, t)
+}
+
+/// 把方向投影到**指定面**的面内坐标（`s, t` 可能超出 `[-1, 1]`）。
+///
+/// 与 `face_st_from_dir` 的区别：这里不重新选面。笔刷要判断「这个方向在某个面
+/// 的像素范围」，就必须能对着任意面投影，哪怕它并不是该方向的主轴面。
+#[inline]
+pub fn face_st_on(face: Face, dir: Vec3) -> (f32, f32) {
     let (main, u_axis, v_axis) = face.basis();
 
     // 由 p = normalize(main + t*V + s*U) 展开：
-    //   dot(p, main) 是正值（主轴优势），
+    //   dot(p, main) 是主轴分量，
     //   dot(p, U) / dot(p, main) = warp(s)
     //   dot(p, V) / dot(p, main) = warp(t)
     let m = dir.dot(main);
-    // m 理论上 > 0；极端数值下防止除零。
-    let inv_m = if m.abs() > f32::EPSILON { 1.0 / m } else { 0.0 };
+    // m 理论上 > 0；投影到非主轴面时可能 <= 0（方向在背面），此时坐标会跑到
+    // 无穷远——调用方用包围盒半径筛掉即可。
+    let inv_m = if m.abs() > f32::EPSILON { 1.0 / m } else { f32::INFINITY };
     let s = unwarp(dir.dot(u_axis) * inv_m);
     let t = unwarp(dir.dot(v_axis) * inv_m);
-
-    (face, s, t)
+    (s, t)
 }
 
 /// 由面 + 像素坐标 `(x, y)` 得到球面单位方向，取像素中心。

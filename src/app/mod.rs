@@ -35,6 +35,8 @@ pub struct App {
     egui_ctx: egui::Context,
     last_mouse: Option<(f64, f64)>,
     right_down: bool,
+    /// 键盘修饰键状态（Ctrl+Z / Ctrl+Y 撤销重做要用）。
+    modifiers: winit::keyboard::ModifiersState,
 }
 
 impl App {
@@ -49,6 +51,7 @@ impl App {
             egui_ctx,
             last_mouse: None,
             right_down: false,
+            modifiers: winit::keyboard::ModifiersState::empty(),
         }
     }
 
@@ -129,6 +132,31 @@ impl ApplicationHandler for App {
                     // 重新按下时清掉"上一位置"，避免第一帧跳一大段
                     if pressed {
                         self.last_mouse = None;
+                    }
+                } else if button == MouseButton::Left {
+                    // 左键刷地形；点在界面上时交给 egui，不动地形。
+                    if pressed {
+                        if !consumed {
+                            session.begin_stroke();
+                        }
+                    } else {
+                        session.end_stroke();
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                use winit::keyboard::{KeyCode, PhysicalKey};
+                if !consumed
+                    && event.state == ElementState::Pressed
+                    && self.modifiers.contains(winit::keyboard::ModifiersState::CONTROL)
+                {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyZ) => self.editor.undo_requested = true,
+                        PhysicalKey::Code(KeyCode::KeyY) => self.editor.redo_requested = true,
+                        _ => {}
                     }
                 }
             }

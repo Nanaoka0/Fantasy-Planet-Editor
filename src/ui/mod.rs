@@ -19,8 +19,26 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
             if ui.button(lang.t("action.export")).clicked() {
                 // M5 接入导出
             }
-            if ui.button(lang.t("action.undo")).clicked() {}
-            if ui.button(lang.t("action.redo")).clicked() {}
+            if ui
+                .add_enabled(
+                    editor.undo.can_undo(),
+                    egui::Button::new(lang.t("action.undo")),
+                )
+                .on_hover_text("Ctrl+Z")
+                .clicked()
+            {
+                editor.undo_requested = true;
+            }
+            if ui
+                .add_enabled(
+                    editor.undo.can_redo(),
+                    egui::Button::new(lang.t("action.redo")),
+                )
+                .on_hover_text("Ctrl+Y")
+                .clicked()
+            {
+                editor.redo_requested = true;
+            }
             ui.separator();
             if ui.button(lang.t("action.reset_view")).clicked() {
                 editor.reset_view = true;

@@ -4,45 +4,10 @@
 //! 界面与渲染都从这里的状态读数据，再把"用户意图"写回成标记位。
 
 use crate::edit::brush::Brush;
+use crate::edit::undo::UndoStack;
+pub use crate::edit::Tool;
 use crate::gen::terrain::TerrainParams;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
-
-/// 当前选中的地形工具。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool {
-    Raise,
-    Lower,
-    Smooth,
-    Flatten,
-    Slope,
-    Canyon,
-    River,
-}
-
-impl Tool {
-    pub const ALL: [Tool; 7] = [
-        Tool::Raise,
-        Tool::Lower,
-        Tool::Smooth,
-        Tool::Flatten,
-        Tool::Slope,
-        Tool::Canyon,
-        Tool::River,
-    ];
-
-    /// 语言包键。
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Tool::Raise => "tool.raise",
-            Tool::Lower => "tool.lower",
-            Tool::Smooth => "tool.smooth",
-            Tool::Flatten => "tool.flatten",
-            Tool::Slope => "tool.slope",
-            Tool::Canyon => "tool.canyon",
-            Tool::River => "tool.river",
-        }
-    }
-}
 
 /// 编辑器状态（与 GPU 无关的部分）。
 ///
@@ -73,6 +38,12 @@ pub struct Editor {
     pub regenerate: bool,
     /// 请求重置视角。
     pub reset_view: bool,
+    /// 请求撤销/重做上一步笔画（每帧开头消费）。
+    pub undo_requested: bool,
+    pub redo_requested: bool,
+    /// 笔画级撤销栈。快照由 `edit::undo` 按 64×64 tile 存放，
+    /// 所以这里只占「笔刷扫过的面积」那么多内存。
+    pub undo: UndoStack,
 }
 
 impl Default for Editor {
@@ -92,6 +63,9 @@ impl Default for Editor {
             hover_elev_m: None,
             regenerate: false,
             reset_view: false,
+            undo_requested: false,
+            redo_requested: false,
+            undo: UndoStack::default(),
         }
     }
 }

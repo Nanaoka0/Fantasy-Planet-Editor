@@ -6,6 +6,8 @@
 //!  - 六个面共用一个索引缓冲，靠 `instance_index` 区分；
 //!  - 高度图以 `texture_2d_array<f32>` 传入，六层对应六个面。
 
+use crate::planet::cube::Face;
+use crate::planet::height::{DirtyRect, HeightRange};
 use crate::render::camera::OrbitCamera;
 
 /// 深度缓冲格式。
@@ -293,6 +295,66 @@ impl PlanetRenderer {
                 },
             );
         }
+    }
+
+    /// 只更新一张高度图里的一个矩形区域（笔刷的热路径）。
+    ///
+    /// `data` 是与 `rect` 同尺寸的行优先量化值；`range` 用来还原成米。
+    /// 行跨度仍按 256 字节对齐填充（`write_texture` 的要求），但只写目标矩形，
+    /// 所以一次 64×64 的笔画更新只有 32 KB 的数据量，与总分辨率无关。
+    pub fn upload_region(
+        &self,
+        queue: &wgpu::Queue,
+        face: Face,
+        rect: DirtyRect,
+        data: &[u16],
+        range: HeightRange,
+    ) {
+        let rect = rect.clamp_to(self.height_res);
+        if rect.is_empty() {
+            return;
+        }
+        let width = rect.width();
+        let height = rect.height();
+        assert_eq!(
+            data.len(),
+            rect.area() as usize,
+            "区域数据长度与矩形不符"
+        );
+
+        let row_bytes = width as usize * 4;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let mut scratch = vec![0u8; padded_row * height as usize];
+        for row in 0..height as usize {
+            let src = &data[row * width as usize..(row + 1) * width as usize];
+            let meters: Vec<f32> = src.iter().map(|&q| range.to_meters(q)).collect();
+            let dst = &mut scratch[row * padded_row..row * padded_row + row_bytes];
+            dst.copy_from_slice(bytemuck::cast_slice(&meters));
+        }
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.height_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: rect.x0,
+                    y: rect.y0,
+                    z: face as u32,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &scratch,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// 写入每帧的相机/星球参数。必须在 `begin_render_pass` 之前调用。

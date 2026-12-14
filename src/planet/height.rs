@@ -270,8 +270,40 @@ impl FaceHeight {
         (dir_center - tangent_u * du - tangent_v * dv).normalize_or_zero()
     }
 
-    /// 用一整张 `res × res` 的量化数据覆盖面内容（**不动 halo**）。
+    /// 读一个面内区域的量化值（行优先，右开区间）。
     ///
+    /// 越界会被夹到 `[0, res]`，保证返回值长度与夹过的矩形一致。
+    pub fn read_region(&self, rect: DirtyRect) -> Vec<u16> {
+        let r = rect.clamp_to(self.res);
+        let mut out = Vec::with_capacity(r.area() as usize);
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                out.push(self.get(x as i32, y as i32));
+            }
+        }
+        out
+    }
+
+    /// 写回一个面内区域（长度必须等于 `rect.area()`）。
+    pub fn write_region(&mut self, rect: DirtyRect, data: &[u16]) {
+        let r = rect.clamp_to(self.res);
+        assert_eq!(
+            data.len(),
+            r.area() as usize,
+            "区域数据长度不符：{} vs {}",
+            data.len(),
+            r.area()
+        );
+        let mut i = 0;
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                self.set(x as i32, y as i32, data[i]);
+                i += 1;
+            }
+        }
+    }
+
+    /// 用一整张 `res × res` 的量化数据覆盖面内容（**不动 halo**）。    ///
     /// `data` 为行优先、`y` 随 `t` 增长（与 `generate_faces` 的输出同序）。
     /// 这是热路径（8192² 时 6700 万像素），所以按行 `copy_from_slice`，
     /// 不走逐像素的 `set`。
