@@ -646,6 +646,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "glam",
+ "image",
  "pollster",
  "rayon",
  "serde_json",

@@ -5,23 +5,37 @@
 
 use crate::app::editor::{Editor, Tool};
 use crate::i18n::Lang;
+use crate::planet::bake::ExportPreset;
 
 /// 绘制整个界面（顶栏 / 左侧工具栏 / 右侧星球参数 / 底部状态栏）。
 pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
+    // 导出过程中禁用一切会写高度场的按钮（后台线程正持有只读快照）。
+    let export_busy = editor.export_running || editor.export_requested;
     egui::Panel::top("topbar").show(root, |ui| {
         ui.horizontal(|ui| {
             ui.heading(lang.t("app.title"));
             ui.label(lang.t("app.subtitle"));
             ui.separator();
-            if ui.button(lang.t("action.generate")).clicked() {
+            if ui
+                .add_enabled(!export_busy, egui::Button::new(lang.t("action.generate")))
+                .clicked()
+            {
                 editor.regenerate = true;
             }
-            if ui.button(lang.t("action.export")).clicked() {
-                // M5 接入导出
+            if ui
+                .add_enabled(!export_busy, egui::Button::new(lang.t("action.export")))
+                .on_hover_text(lang.t("export.hint"))
+                .clicked()
+            {
+                editor.export_requested = true;
+            }
+            if editor.export_running {
+                ui.spinner();
+                ui.label(lang.t("status.exporting"));
             }
             if ui
                 .add_enabled(
-                    editor.undo.can_undo(),
+                    editor.undo.can_undo() && !export_busy,
                     egui::Button::new(lang.t("action.undo")),
                 )
                 .on_hover_text("Ctrl+Z")
@@ -31,7 +45,7 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
             }
             if ui
                 .add_enabled(
-                    editor.undo.can_redo(),
+                    editor.undo.can_redo() && !export_busy,
                     egui::Button::new(lang.t("action.redo")),
                 )
                 .on_hover_text("Ctrl+Y")
@@ -85,6 +99,31 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                     None => format!("{}: -", lang.t("status.gen")),
                 };
                 ui.label(gen_text);
+                ui.separator();
+                if editor.export_running {
+                    ui.label(format!(
+                        "{}: {}×{}",
+                        lang.t("status.exporting"),
+                        editor.export_res.max(2),
+                        editor.export_res.max(2) / 2
+                    ));
+                } else if let Some(err) = &editor.export_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 120, 110),
+                        format!("{}: {err}", lang.t("export.failed")),
+                    );
+                } else if let Some(r) = &editor.export_result {
+                    ui.label(format!(
+                        "{}: {} {} · {:.1} MB · {:.0} ms",
+                        lang.t("export.done"),
+                        r.files,
+                        lang.t("export.files"),
+                        r.bytes as f64 / (1024.0 * 1024.0),
+                        r.total_ms
+                    ));
+                } else {
+                    ui.label(format!("{}: -", lang.t("status.export")));
+                }
                 ui.separator();
                 match editor.hover_elev_m {
                     Some(m) => {
@@ -175,10 +214,77 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         ui.label(lang.t("planet.seed"));
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut editor.seed).speed(1.0));
-            if ui.button(lang.t("planet.regenerate")).clicked() {
+            if ui
+                .add_enabled(
+                    !export_busy,
+                    egui::Button::new(lang.t("planet.regenerate")),
+                )
+                .clicked()
+            {
                 editor.regenerate = true;
             }
         });
+
+        ui.separator();
+        ui.heading(lang.t("export.title"));
+        ui.add_space(4.0);
+
+        ui.add_enabled_ui(!export_busy, |ui| {
+            ui.label(lang.t("export.width"));
+            egui::ComboBox::from_id_salt("export_res")
+                .selected_text(format!(
+                    "{}×{}",
+                    editor.export_res.max(2),
+                    editor.export_res.max(2) / 2
+                ))
+                .show_ui(ui, |ui| {
+                    for w in [2048u32, 4096, 8192, 16384] {
+                        ui.selectable_value(
+                            &mut editor.export_res,
+                            w,
+                            format!("{w}×{}", w / 2),
+                        );
+                    }
+                });
+
+            ui.label(lang.t("export.preset"));
+            egui::ComboBox::from_id_salt("export_preset")
+                .selected_text(lang.t(editor.export_preset.label_key()))
+                .show_ui(ui, |ui| {
+                    for preset in ExportPreset::ALL {
+                        ui.selectable_value(
+                            &mut editor.export_preset,
+                            preset,
+                            lang.t(preset.label_key()),
+                        );
+                    }
+                });
+        });
+
+        ui.add_space(4.0);
+        if editor.export_running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(lang.t("status.exporting"));
+            });
+        } else if let Some(err) = &editor.export_error {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 120, 110),
+                format!("{}: {err}", lang.t("export.failed")),
+            );
+        } else if let Some(r) = &editor.export_result {
+            ui.label(format!(
+                "{} · {}×{} · {} {} · {:.1} MB · {:.0} ms",
+                lang.t("export.done"),
+                r.width,
+                r.height,
+                r.files,
+                lang.t("export.files"),
+                r.bytes as f64 / (1024.0 * 1024.0),
+                r.total_ms
+            ));
+            ui.small(format!("{}: {}", lang.t("export.output"), r.dir));
+        }
     });
 }
 

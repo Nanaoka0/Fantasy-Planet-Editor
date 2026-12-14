@@ -17,6 +17,7 @@
 
 pub mod app;
 pub mod edit;
+pub mod export;
 pub mod gen;
 pub mod i18n;
 pub mod planet;

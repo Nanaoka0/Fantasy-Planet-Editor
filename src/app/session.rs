@@ -3,13 +3,14 @@
 //! 这是**适配层**：把领域层的 `gen` / `render` 接到 wgpu 与 egui 上。
 //! 它不知道输入事件怎么来（那是 `app::App` 的职责），只负责"画一帧"。
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use crate::app::editor::Editor;
+use crate::app::editor::{Editor, ExportSummary};
 use crate::edit::apply::{apply_dab_recorded, DabStrength, StrokeCtx, NO_DIRTY};
 use crate::edit::brush::stroke_dabs;
 use crate::edit::undo::StrokeRecorder;
+use crate::export::{self, ExportOptions, ExportReport};
 use crate::gen::terrain::generate_faces;
 use crate::i18n::Lang;
 use crate::planet::cube::Face;
@@ -81,7 +82,12 @@ pub struct Session {
     /// 逐点贴地的笔刷圆环。
     cursor: CursorRenderer,
     /// CPU 权威高度场：拾取、光标贴地、后续笔刷编辑都读它。
-    heights: HeightField,
+    ///
+    /// 用 `Arc` 是为了让导出线程持有一份只读快照：导出期间不复制 800 MB，
+    /// 也不加锁——主线程只是**禁止编辑**，读取（拾取/光标）仍然并发安全。
+    heights: Arc<HeightField>,
+    /// 正在运行的导出任务；`None` 表示没有导出。
+    export_rx: Option<mpsc::Receiver<(Arc<HeightField>, Result<ExportReport, String>)>>,
     /// 左键是否按住（按住 = 正在刷地形）。
     painting: bool,
     /// 当前笔画；`None` 表示没有进行中的拖动。
@@ -176,11 +182,12 @@ impl Session {
             cursor_px: None,
             hover: None,
             cursor: cursor_renderer,
-            heights: HeightField::with_range(
+            heights: Arc::new(HeightField::with_range(
                 editor.display_res,
                 crate::DEFAULT_HALO,
                 HeightRange::DEFAULT,
-            ),
+            )),
+            export_rx: None,
             painting: false,
             stroke: None,
             #[cfg(debug_assertions)]
@@ -217,6 +224,11 @@ impl Session {
 
     /// 消费编辑器的"待重新生成"标记：GPU compute 优先，任何一步不支持就回退 CPU。
     pub fn regenerate(&mut self, editor: &mut Editor) {
+        // 导出线程正拿着旧高度场的只读快照：此时替换/编辑会踩到它。
+        // 界面已经禁用了生成按钮，这里再兜一层。
+        if self.export_rx.is_some() {
+            return;
+        }
         let res = editor.display_res;
         let params = editor.terrain_params();
         let started = Instant::now();
@@ -232,7 +244,11 @@ impl Session {
 
         // CPU 权威高度场跟着分辨率走（拾取与后续笔刷都读它）
         if self.heights.res() != res {
-            self.heights = HeightField::with_range(res, crate::DEFAULT_HALO, HeightRange::DEFAULT);
+            self.heights = Arc::new(HeightField::with_range(
+                res,
+                crate::DEFAULT_HALO,
+                HeightRange::DEFAULT,
+            ));
         }
 
         let gpu_ready = editor.use_gpu && self.terrain_gen.as_ref().is_some_and(|g| g.supports(res));
@@ -259,10 +275,14 @@ impl Session {
             // 把 GPU 结果读回 CPU 高度场。代价是一次 6×res²×4 字节的传输
             // （2048² 约 100 MB），换来拾取和笔刷不需要任何 GPU 同步。
             let faces = self.readback_heights(res);
-            self.heights.set_all_meters(&faces);
+            Arc::get_mut(&mut self.heights)
+                .expect("导出期间已禁止 regenerate，Arc 应当独占")
+                .set_all_meters(&faces);
         } else {
             let faces = generate_faces(res, &params);
-            self.heights.set_all_meters(&faces);
+            Arc::get_mut(&mut self.heights)
+                .expect("导出期间已禁止 regenerate，Arc 应当独占")
+                .set_all_meters(&faces);
             self.planet.upload(device, queue, res, &faces);
         }
 
@@ -383,6 +403,9 @@ impl Session {
     ///
     /// 抬笔时把整笔的 tile 快照交给 `Editor::undo`。
     fn apply_brush(&mut self, editor: &mut Editor, hover: Option<SurfaceHit>, dt: f32) {
+        if self.export_rx.is_some() {
+            return;
+        }
         if !self.painting || !editor.tool.sculpts_height() {
             if let Some(stroke) = self.stroke.take() {
                 let stroke = stroke.recorder.finish();
@@ -416,14 +439,15 @@ impl Session {
         let spacing = (brush.angular_radius(planet_radius_m) * 0.25).max(1e-6);
         let dt = dt.clamp(0.0, MAX_STEP_SECONDS);
         let mut dirty = NO_DIRTY;
+        let field = Arc::get_mut(&mut self.heights).expect("导出期间由 export_rx 拦截，不会走到这里");
 
         if self.stroke.is_none() {
             // 起笔：快照锚点高度（压平的目标、坡度的基准）
-            let ctx = StrokeCtx::start(dir, self.heights.height_m(dir));
+            let ctx = StrokeCtx::start(dir, field.height_m(dir));
             let mut recorder = StrokeRecorder::new();
             let strength = dab_strength(tool, brush.strength, dt);
             dirty = apply_dab_recorded(
-                &mut self.heights,
+                field,
                 tool,
                 &brush,
                 planet_radius_m,
@@ -450,7 +474,7 @@ impl Session {
                 let mut ctx = stroke.ctx;
                 ctx.current_dir = *dab;
                 let one = apply_dab_recorded(
-                    &mut self.heights,
+                    field,
                     tool,
                     &brush,
                     planet_radius_m,
@@ -526,7 +550,7 @@ impl Session {
             min_m: range.min_m,
             max_m: range.max_m,
         };
-        pick::ray_surface(&ray, editor.planet_radius_m, &self.heights, relief)
+        pick::ray_surface(&ray, editor.planet_radius_m, &*self.heights, relief)
     }
 
     /// 把「约 N 个屏幕像素」换算成命中点处的角宽，让光标线宽缩放时恒定。
@@ -544,6 +568,87 @@ impl Session {
         self.camera = OrbitCamera::default();
         self.camera.planet_radius = editor.planet_radius_m;
         self.camera.distance = editor.planet_radius_m * 3.2;
+    }
+
+    /// 把导出任务丢到后台线程。
+    ///
+    /// 高度场是 `Arc<HeightField>`，线程拿的是一份只读共享，不复制、不加锁。
+    /// 代价是导出期间必须禁止编辑（`editor.export_running`），否则主线程
+    /// 会通过 `Arc::get_mut` 拿到 `None`。这是有意的取舍：8192² 的高度场
+    /// 复制一份要 805 MB，而导出本来就是低频操作。
+    fn start_export(&mut self, editor: &mut Editor) {
+        editor.export_requested = false;
+        if self.export_rx.is_some() {
+            return;
+        }
+
+        // 收尾正在进行的笔画：导出的必须是「松手之后」的确定状态。
+        self.painting = false;
+        self.apply_brush(editor, None, 0.0);
+
+        let opts = ExportOptions {
+            width: editor.export_res.max(2),
+            preset: editor.export_preset,
+            planet_radius_m: editor.planet_radius_m,
+            sea_level_m: editor.sea_level_m,
+            seed: editor.seed,
+            out_dir: export_dir(),
+        };
+
+        editor.export_running = true;
+        editor.export_result = None;
+        editor.export_error = None;
+
+        let snapshot = Arc::clone(&self.heights);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let report = export::export(&snapshot, &opts);
+            // 把 Arc 一起送回来，任务结束后主线程立刻恢复独占。
+            let _ = tx.send((snapshot, report));
+        });
+        self.export_rx = Some(rx);
+        self.egui_ctx.request_repaint();
+    }
+
+    /// 非阻塞地检查导出线程。
+    fn poll_export(&mut self, editor: &mut Editor) {
+        let Some(rx) = &self.export_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((_snapshot, result)) => {
+                self.export_rx = None;
+                editor.export_running = false;
+                match result {
+                    Ok(report) => {
+                        editor.export_result = Some(ExportSummary {
+                            dir: report.dir.display().to_string(),
+                            files: report.files.len(),
+                            bytes: report.total_bytes(),
+                            width: report.grid.0,
+                            height: report.grid.1,
+                            total_ms: report.total_ms,
+                            bake_ms: report.bake_ms,
+                        });
+                        editor.export_error = None;
+                    }
+                    Err(err) => {
+                        eprintln!("[export] 失败: {err}");
+                        editor.export_error = Some(err);
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                // 让 egui 持续重绘，转圈动画才不会停。
+                self.egui_ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // 线程 panic 时通道断开。`Arc` 仍由主线程持有，数据不会丢。
+                self.export_rx = None;
+                editor.export_running = false;
+                editor.export_error = Some("导出线程异常退出（详见控制台）".to_string());
+            }
+        }
     }
 
     /// 绘制一帧：星球 + 界面。
@@ -564,6 +669,31 @@ impl Session {
             }
         }
         self.last_frame_at = Some(now);
+
+        self.poll_export(editor);
+
+        // 导出期间禁止一切会写高度场的操作：后台线程持有同一个 Arc 的只读快照。
+        if editor.export_running {
+            editor.regenerate = false;
+            editor.undo_requested = false;
+            editor.redo_requested = false;
+        }
+        if std::mem::take(&mut editor.export_requested) {
+            self.start_export(editor);
+        }
+
+        // 自动化复验：`FPE_EXPORT=<宽度>` 启动后自动导出一次（仅 debug 构建）。
+        // 导出完成后 `export_result` 非空，不会重复触发。
+        #[cfg(debug_assertions)]
+        if let Some(width) = demo_export_width() {
+            if self.export_rx.is_none()
+                && editor.export_result.is_none()
+                && editor.export_error.is_none()
+            {
+                editor.export_res = width;
+                editor.export_requested = true;
+            }
+        }
 
         // 自动化截图：把「按住左键」钉在一段固定时间里，用来复验笔刷真的改了高度。
         #[cfg(debug_assertions)]
@@ -586,15 +716,19 @@ impl Session {
 
         // 撤销/重做：领域层换好 CPU 数据，这里只负责把脏矩形重新传上 GPU。
         if std::mem::take(&mut editor.undo_requested) {
-            if let Some(rects) = editor.undo.undo(&mut self.heights) {
-                self.upload_rects(rects);
-                self.verify_height_upload();
+            if let Some(field) = Arc::get_mut(&mut self.heights) {
+                if let Some(rects) = editor.undo.undo(field) {
+                    self.upload_rects(rects);
+                    self.verify_height_upload();
+                }
             }
         }
         if std::mem::take(&mut editor.redo_requested) {
-            if let Some(rects) = editor.undo.redo(&mut self.heights) {
-                self.upload_rects(rects);
-                self.verify_height_upload();
+            if let Some(field) = Arc::get_mut(&mut self.heights) {
+                if let Some(rects) = editor.undo.redo(field) {
+                    self.upload_rects(rects);
+                    self.verify_height_upload();
+                }
             }
         }
 
@@ -781,6 +915,29 @@ impl Session {
         // egui 0.38 要求显式消费完增量，否则 TexturesDelta 的 Drop 会 panic
         full_output.textures_delta.clear();
     }
+}
+
+/// 读取 `FPE_EXPORT="宽度"`，启动后自动导出一次，用于自动化复验。
+#[cfg(debug_assertions)]
+fn demo_export_width() -> Option<u32> {
+    use std::sync::OnceLock;
+    static WIDTH: OnceLock<Option<u32>> = OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::env::var("FPE_EXPORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|w| w.clamp(64, 16384))
+    })
+}
+
+/// 默认导出目录：`<工作目录>/exports`。
+///
+/// 文件名里已经带种子和尺寸，所以不再按星球建子目录；重复导出会覆盖
+/// 同名文件，不会堆出一堆几百 MB 的历史目录。
+fn export_dir() -> std::path::PathBuf {
+    std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("exports")
 }
 
 /// 读取 `FPE_CURSOR="x,y"`（客户区像素）作为虚拟光标位置，用于自动化截图。

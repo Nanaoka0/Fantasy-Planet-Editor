@@ -7,7 +7,20 @@ use crate::edit::brush::Brush;
 use crate::edit::undo::UndoStack;
 pub use crate::edit::Tool;
 use crate::gen::terrain::TerrainParams;
+use crate::planet::bake::ExportPreset;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
+
+/// 一次导出的结果摘要，供状态栏显示。纯数据，与 `export` 适配层解耦。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSummary {
+    pub dir: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub total_ms: f32,
+    pub bake_ms: f32,
+}
 
 /// 编辑器状态（与 GPU 无关的部分）。
 ///
@@ -44,6 +57,16 @@ pub struct Editor {
     /// 笔画级撤销栈。快照由 `edit::undo` 按 64×64 tile 存放，
     /// 所以这里只占「笔刷扫过的面积」那么多内存。
     pub undo: UndoStack,
+    /// 导出预设与经纬图宽度。
+    pub export_preset: ExportPreset,
+    /// 请求开始导出（每帧开头消费）。
+    pub export_requested: bool,
+    /// 导出线程是否在跑；期间禁用地形编辑，避免和只读快照抢数据。
+    pub export_running: bool,
+    /// 最近一次导出的摘要（成功时）。
+    pub export_result: Option<ExportSummary>,
+    /// 最近一次导出的错误（失败时）。
+    pub export_error: Option<String>,
 }
 
 impl Default for Editor {
@@ -66,6 +89,11 @@ impl Default for Editor {
             undo_requested: false,
             redo_requested: false,
             undo: UndoStack::default(),
+            export_preset: ExportPreset::AlbedoHeight,
+            export_requested: false,
+            export_running: false,
+            export_result: None,
+            export_error: None,
         }
     }
 }

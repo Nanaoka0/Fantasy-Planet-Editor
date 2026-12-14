@@ -163,6 +163,18 @@ fn adapters_do_not_cross_depend() {
             );
         }
     }
+
+    // 导出层只负责「领域数据 → 文件」，不应该反过来依赖 GPU / 窗口 / 界面。
+    for (path, text) in files_in("export") {
+        let code = code_only(&text);
+        for needle in ["wgpu", "winit", "egui", "crate::ui", "crate::app", "crate::render"] {
+            assert!(
+                !code.contains(needle),
+                "{} 引用了 {needle}（导出层不应依赖 GPU / 界面 / 应用层）",
+                path.display()
+            );
+        }
+    }
 }
 
 /// 入口文件必须保持"只负责启动"。
