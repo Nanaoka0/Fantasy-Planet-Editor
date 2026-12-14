@@ -91,18 +91,25 @@ mod tests {
         // 界面上一定会用到的键，缺一个就会显示成英文键名
         for key in [
             "app.title",
-            "tool.raise",
-            "tool.lower",
-            "tool.smooth",
-            "tool.flatten",
-            "tool.slope",
             "brush.radius",
             "brush.strength",
             "brush.hardness",
             "action.export",
+            "action.reset_north",
+            "action.reset_view",
+            "view.title",
+            "view.longitude",
+            "view.latitude",
+            "view.tilt",
+            "view.zoom",
             "status.ready",
         ] {
             assert!(lang.has(key), "缺少必需键: {key}");
+        }
+
+        // 每个工具都必须有文案，否则界面上会出现 `tool.xxx` 这种键名。
+        for tool in crate::edit::tool::Tool::ALL {
+            assert!(lang.has(tool.label_key()), "缺少工具文案: {}", tool.label_key());
         }
     }
 

@@ -54,6 +54,13 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                 editor.redo_requested = true;
             }
             ui.separator();
+            if ui
+                .button(lang.t("action.reset_north"))
+                .on_hover_text(lang.t("view.hint"))
+                .clicked()
+            {
+                editor.reset_north = true;
+            }
             if ui.button(lang.t("action.reset_view")).clicked() {
                 editor.reset_view = true;
             }
@@ -146,7 +153,7 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                 ui.separator();
                 ui.label(lang.t("hint.right_drag"));
                 ui.separator();
-                ui.label(lang.t("hint.scroll_size"));
+                ui.label(lang.t("hint.scroll_zoom"));
             });
         });
 
@@ -154,7 +161,12 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         ui.heading(lang.t("panel.tools"));
         ui.add_space(4.0);
 
+        let mut last_group = None;
         for tool in Tool::ALL {
+            if last_group.is_some_and(|g| g != tool.group()) {
+                ui.separator();
+            }
+            last_group = Some(tool.group());
             ui.selectable_value(&mut editor.tool, tool, lang.t(tool.label_key()));
         }
 
@@ -222,6 +234,44 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                 .clicked()
             {
                 editor.regenerate = true;
+            }
+        });
+
+        ui.separator();
+        ui.heading(lang.t("view.title"));
+        ui.add_space(4.0);
+
+        let mut view_changed = false;
+        ui.label(lang.t("view.longitude"));
+        view_changed |= ui
+            .add(egui::Slider::new(&mut editor.view_lon_deg, -180.0..=180.0).suffix("°"))
+            .changed();
+        ui.label(lang.t("view.latitude"));
+        view_changed |= ui
+            .add(egui::Slider::new(&mut editor.view_lat_deg, -85.0..=85.0).suffix("°"))
+            .changed();
+        ui.label(lang.t("view.tilt"));
+        view_changed |= ui
+            .add(egui::Slider::new(&mut editor.view_tilt_deg, 0.0..=80.0).suffix("°"))
+            .changed();
+        ui.label(lang.t("view.zoom"));
+        view_changed |= ui
+            .add(
+                egui::Slider::new(&mut editor.view_zoom, 1.005..=30.0)
+                    .logarithmic(true)
+                    .suffix(" R"),
+            )
+            .changed();
+        if view_changed {
+            editor.view_dirty = true;
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button(lang.t("action.reset_north")).clicked() {
+                editor.reset_north = true;
+            }
+            if ui.button(lang.t("action.reset_view")).clicked() {
+                editor.reset_view = true;
             }
         });
 

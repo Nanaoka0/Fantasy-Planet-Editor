@@ -15,6 +15,7 @@ use crate::edit::brush::{falloff, Brush};
 use crate::edit::tool::Tool;
 use crate::planet::cube::{angle_between, dir_from_texel, face_st_on, faces_touched_by_cap, Face};
 use crate::planet::height::{DirtyRect, HeightField};
+use crate::planet::noise::{self, Fbm, Perlin3};
 use crate::edit::undo::StrokeRecorder;
 
 /// 一次拖动（stroke）内不变的上下文。
@@ -51,6 +52,44 @@ pub struct DabStrength {
 
 /// 坡度的默认高度梯度（米/米）。
 const SLOPE_GRADE: f32 = 0.20;
+
+/// 噪波 / 山脊笔刷的固定种子。
+///
+/// 固定而不是每笔随机：同一个位置永远得到同一片起伏，来回涂抹只会加强它，
+/// 不会变成"每次都不一样"的雪花。
+const BRUSH_NOISE_SEED: u32 = 0x5EED_2A17;
+
+/// 噪波笔刷的 fBm 参数：层数少一点，笔刷级别的起伏不需要太细。
+const NOISE_FBM: Fbm = Fbm {
+    octaves: 3,
+    lacunarity: 2.0,
+    gain: 0.5,
+};
+
+/// 山脊笔刷的 fBm 参数。
+const RIDGE_FBM: Fbm = Fbm {
+    octaves: 4,
+    lacunarity: 2.1,
+    gain: 0.55,
+};
+
+/// 山脊笔刷的放大系数：`ridged` 的均值约 0.35，乘上去之后峰顶接近满强度。
+const RIDGE_GAIN: f32 = 1.6;
+
+/// 阶地的阶梯高度（米）。
+///
+/// 跟笔刷大小走：小笔刷做细阶地，大笔刷做大台地，
+/// 这样同一个滑块在不同缩放下都好看。
+pub fn terrace_step_m(angular_radius: f32, planet_radius_m: f32) -> f32 {
+    (angular_radius * planet_radius_m * 0.04).clamp(15.0, 5_000.0)
+}
+
+/// `[0, 1]` 上的 smoothstep。
+#[inline]
+fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// 所有面都不脏。
 pub const NO_DIRTY: [DirtyRect; 6] = [DirtyRect::EMPTY; 6];
@@ -96,6 +135,10 @@ pub fn apply_dab_recorded(
     if radius_px <= 0 {
         return dirty;
     }
+
+    // 噪波频率跟着笔刷走：同一把刷子在任何星球半径下都保持"约 1/3 半径"的起伏。
+    let noise_freq = (2.5 / angular).clamp(1.0, 4096.0);
+    let terrace_step = terrace_step_m(angular, planet_radius_m);
 
     let hardness = brush.hardness.clamp(0.0, 0.999);
     let center = center.normalize_or_zero();
@@ -172,6 +215,40 @@ pub fn apply_dab_recorded(
                     Tool::Canyon => {
                         // 指数 < 1：边缘更陡、底部更平，接近「开凿」的手感
                         h - strength.meters * w.powf(0.35)
+                    }
+                    Tool::Noise => {
+                        let n = noise::fbm(
+                            &Perlin3::new(BRUSH_NOISE_SEED),
+                            dir * noise_freq,
+                            NOISE_FBM,
+                        );
+                        h + strength.meters * w * n
+                    }
+                    Tool::Ridge => {
+                        let r = noise::ridged(
+                            &Perlin3::new(BRUSH_NOISE_SEED ^ 0x9E37_79B9),
+                            dir * noise_freq,
+                            RIDGE_FBM,
+                            2.0,
+                        );
+                        h + strength.meters * w * r * RIDGE_GAIN
+                    }
+                    Tool::Crater => {
+                        // 形状直接用归一化角距离，不再乘衰减曲线：
+                        // 中心下凹、0.55~0.84 处隆起成环，边缘自己收敛到 0。
+                        // 这样硬度滑块不会把坑口削成圆台。
+                        let t = (ang / angular).clamp(0.0, 1.0);
+                        let bowl = 1.0 - smoothstep01(0.0, 0.62, t);
+                        let rim = smoothstep01(0.55, 0.80, t)
+                            * (1.0 - smoothstep01(0.84, 1.0, t));
+                        h + strength.meters * (rim * 1.15 - bowl * 0.85)
+                    }
+                    Tool::Terrace => {
+                        // 吸附到绝对台阶（而不是相对当前高度），
+                        // 这样多次涂抹会在同一组台面上收敛。
+                        let target = (h / terrace_step).round() * terrace_step;
+                        let k = (strength.mix * w).clamp(0.0, 1.0);
+                        h + (target - h) * k
                     }
                     Tool::River => h,
                 };
@@ -447,7 +524,15 @@ mod tests {
     #[test]
     fn dirty_rect_covers_every_change() {
         let center = Vec3::new(1.0, 1.0, 1.0).normalize();
-        for tool in [Tool::Raise, Tool::Lower, Tool::Canyon] {
+        for tool in [
+            Tool::Raise,
+            Tool::Lower,
+            Tool::Canyon,
+            Tool::Noise,
+            Tool::Ridge,
+            Tool::Crater,
+            Tool::Terrace,
+        ] {
             let mut f = field_at(96, 0.0);
             let before = field_at(96, 0.0);
             let ctx = StrokeCtx::start(center, 0.0);
@@ -570,6 +655,164 @@ mod tests {
             );
         }
         assert!(f.height_m(center) < -100.0);
+    }
+
+    /// 笔刷内的某个方向：离 `center` 的角距离为 `angle`，方位角 `azimuth`。
+    fn dir_at(center: Vec3, angle: f32, azimuth: f32) -> Vec3 {
+        let hint = if center.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let u = center.cross(hint).normalize();
+        let v = center.cross(u).normalize();
+        (center * angle.cos() + (u * azimuth.cos() + v * azimuth.sin()) * angle.sin())
+            .normalize()
+    }
+
+    /// 噪波笔刷：既抬也压，且都不超过给定强度。
+    #[test]
+    fn noise_adds_symmetric_roughness() {
+        let mut f = field_at(192, 0.0);
+        let center = Vec3::Z;
+        let ctx = StrokeCtx::start(center, 0.0);
+        let meters = 120.0;
+        apply_dab(
+            &mut f,
+            Tool::Noise,
+            &brush(250_000.0),
+            R,
+            center,
+            DabStrength { meters, mix: 0.0 },
+            &ctx,
+        );
+
+        let angular = 250_000.0 / R;
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for i in 0..32 {
+            for j in 0..4 {
+                let az = i as f32 / 32.0 * std::f32::consts::TAU;
+                let t = 0.2 + j as f32 * 0.15;
+                let h = f.height_m(dir_at(center, angular * t, az));
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        assert!(hi > 20.0, "噪波没有抬起任何地方（最高 {hi}）");
+        assert!(lo < -20.0, "噪波没有压低任何地方（最低 {lo}）");
+        assert!(
+            hi <= meters * 1.2 && lo >= -meters * 1.2,
+            "噪波超出强度范围：{lo}..{hi}"
+        );
+        // 半径外不能动
+        assert!(f.height_m(dir_at(center, angular * 1.3, 0.4)).abs() < 1.0);
+    }
+
+    /// 山脊笔刷只加不减，并且能明显抬起。
+    #[test]
+    fn ridge_only_raises() {
+        let mut f = field_at(192, 0.0);
+        let center = Vec3::Z;
+        let ctx = StrokeCtx::start(center, 0.0);
+        apply_dab(
+            &mut f,
+            Tool::Ridge,
+            &brush(250_000.0),
+            R,
+            center,
+            DabStrength {
+                meters: 150.0,
+                mix: 0.0,
+            },
+            &ctx,
+        );
+
+        let angular = 250_000.0 / R;
+        let mut hi = f32::MIN;
+        for i in 0..24 {
+            for j in 0..6 {
+                let az = i as f32 / 24.0 * std::f32::consts::TAU;
+                let t = 0.1 + j as f32 * 0.14;
+                let h = f.height_m(dir_at(center, angular * t, az));
+                assert!(h >= -0.5, "山脊不该下切：{h} m");
+                hi = hi.max(h);
+            }
+        }
+        assert!(hi > 60.0, "山脊抬升不足（最高 {hi} m）");
+    }
+
+    /// 环形山：中心下凹、环带隆起、圈外不动。
+    #[test]
+    fn crater_digs_a_bowl_and_raises_a_rim() {
+        let mut f = field_at(192, 0.0);
+        let center = Vec3::Z;
+        let ctx = StrokeCtx::start(center, 0.0);
+        apply_dab(
+            &mut f,
+            Tool::Crater,
+            &brush(250_000.0),
+            R,
+            center,
+            DabStrength {
+                meters: 100.0,
+                mix: 0.0,
+            },
+            &ctx,
+        );
+
+        let angular = 250_000.0 / R;
+        let bowl = f.height_m(center);
+        let rim = f.height_m(dir_at(center, angular * 0.7, 0.0));
+        assert!(bowl < -30.0, "坑底没有下沉：{bowl}");
+        assert!(rim > 30.0, "环带没有隆起：{rim}");
+        assert!(rim > bowl + 60.0);
+        assert!(
+            f.height_m(dir_at(center, angular * 1.25, 0.0)).abs() < 1.0,
+            "圈外不该被改动"
+        );
+    }
+
+    /// 阶地：反复涂抹后高度收敛到阶梯网格上。
+    #[test]
+    fn terrace_snaps_heights_to_a_grid() {
+        let mut f = field_at(96, 0.0);
+        // 铺一个从 -1500 m 到 +1500 m 的斜坡
+        for face in Face::ALL {
+            let fh = f.face_mut(face);
+            for y in 0..96 {
+                for x in 0..96 {
+                    fh.set(x, y, HeightRange::DEFAULT.to_u16(x as f32 * 30.0 - 1500.0));
+                }
+            }
+        }
+
+        let center = Vec3::Z;
+        let ctx = StrokeCtx::start(center, 0.0);
+        let angular = 600_000.0 / R;
+        let step = terrace_step_m(angular, R);
+        for _ in 0..80 {
+            apply_dab(
+                &mut f,
+                Tool::Terrace,
+                &brush(600_000.0),
+                R,
+                center,
+                DabStrength { meters: 0.0, mix: 0.6 },
+                &ctx,
+            );
+        }
+
+        for i in 0..8 {
+            let d = dir_at(center, angular * 0.4, i as f32 / 8.0 * std::f32::consts::TAU);
+            let h = f.height_m(d);
+            let off = (h / step - (h / step).round()).abs() * step;
+            assert!(off < 5.0, "{h} m 没有贴到 {step} m 的台阶上（差 {off} m）");
+        }
+    }
+
+    #[test]
+    fn terrace_step_scales_with_brush() {
+        // 小笔刷细、大笔刷粗，且永远落在合理区间
+        let small = terrace_step_m(20_000.0 / R, R);
+        let large = terrace_step_m(600_000.0 / R, R);
+        assert!(small < large);
+        assert!(small >= 15.0 && large <= 5_000.0);
     }
 
     /// 关键回归：在面边缘落笔时，两个面都要被改，且接缝处高度连续。

@@ -117,7 +117,15 @@ impl ApplicationHandler for App {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
-                        session.camera.orbit(dx, dy);
+                        // 和谷歌地球一致：拖动地球；Shift 上下俯仰；Ctrl 左右转罗盘。
+                        use winit::keyboard::ModifiersState as M;
+                        if self.modifiers.contains(M::SHIFT) {
+                            session.camera.tilt_by(dy);
+                        } else if self.modifiers.contains(M::CONTROL) {
+                            session.camera.bearing_by(dx);
+                        } else {
+                            session.camera.orbit(dx, dy);
+                        }
                     }
                 }
                 self.last_mouse = Some((position.x, position.y));
@@ -166,7 +174,8 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
                     };
-                    session.camera.zoom(d * 0.8);
+                    // 以光标下的地表点为焦点缩放（Google Earth 的手感）
+                    session.zoom_camera(d * 0.8);
                 }
             }
             _ => {}

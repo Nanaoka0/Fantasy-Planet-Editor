@@ -13,6 +13,10 @@
   "tool.flatten": "压平",
   "tool.slope": "坡度",
   "tool.canyon": "开凿峡谷",
+  "tool.noise": "噪波起伏",
+  "tool.ridge": "山脊",
+  "tool.crater": "环形山",
+  "tool.terrace": "阶地",
   "tool.river": "绘制河流",
 
   "brush.radius": "笔刷半径",
@@ -28,10 +32,18 @@
   "planet.regenerate": "重新生成",
   "planet.seed": "随机种子",
 
+  "view.title": "视角",
+  "view.longitude": "经度",
+  "view.latitude": "纬度",
+  "view.tilt": "俯仰",
+  "view.zoom": "距离",
+  "view.hint": "右键拖动旋转 · Shift+右键俯仰 · Ctrl+右键转方位 · 滚轮缩放",
+
   "action.generate": "生成星球",
   "action.export": "导出贴图",
   "action.undo": "撤销",
   "action.redo": "重做",
+  "action.reset_north": "回正（正北朝上）",
   "action.reset_view": "重置视角",
 
   "export.title": "导出贴图",
@@ -62,6 +74,6 @@
   "unit.km": "公里",
 
   "hint.shift_invert": "按住 Shift 反向",
-  "hint.scroll_size": "滚轮调整笔刷大小",
-  "hint.right_drag": "右键拖动旋转视角"
+  "hint.scroll_zoom": "滚轮缩放",
+  "hint.right_drag": "右键拖动旋转 · Shift 俯仰 · Ctrl 转方位"
 }

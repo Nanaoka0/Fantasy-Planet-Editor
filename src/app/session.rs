@@ -50,7 +50,8 @@ fn dab_strength(tool: crate::edit::Tool, strength_per_second: f32, dt: f32) -> D
     match tool {
         crate::edit::Tool::Smooth
         | crate::edit::Tool::Flatten
-        | crate::edit::Tool::Slope => DabStrength {
+        | crate::edit::Tool::Slope
+        | crate::edit::Tool::Terrace => DabStrength {
             meters: 0.0,
             mix: (MIX_PER_SECOND * dt).clamp(0.0, 1.0),
         },
@@ -570,6 +571,43 @@ impl Session {
         self.camera.distance = editor.planet_radius_m * 3.2;
     }
 
+    /// 滚轮缩放：以光标下的地表点为焦点，Google Earth 那样“指着哪放大哪”。
+    pub fn zoom_camera(&mut self, delta: f32) {
+        let cursor = self.cursor_on_sphere();
+        self.camera.zoom_toward(delta, cursor);
+    }
+
+    /// 光标射线与基础球面（未位移）的交点方向。
+    ///
+    /// 缩放焦点用**基础球面**而不是位移表面就够了：这里只需要一个经纬度，
+    /// 而 `ray_surface` 每一步要点采样高度图，滚轮事件里没必要付这个代价。
+    fn cursor_on_sphere(&self) -> Option<Vec3> {
+        let (x, y) = self.cursor_px?;
+        let w = self.config.width.max(1) as f32;
+        let h = self.config.height.max(1) as f32;
+        let ndc = glam::Vec2::new(2.0 * x / w - 1.0, 1.0 - 2.0 * y / h);
+        let ray = self.camera.ray_from_ndc(ndc, w / h);
+        let t = ray.sphere(self.camera.planet_radius)?;
+        Some(ray.at(t).normalize_or_zero())
+    }
+
+    /// 视角滑块 → 相机；再把相机状态写回编辑器供界面显示。
+    ///
+    /// 双向同步只在「滑块真的变了」（`view_dirty`）时才覆盖相机，
+    /// 否则每帧都会把鼠标拖出来的视角弹回上一帧的滑块值。
+    fn sync_view(&mut self, editor: &mut Editor) {
+        if std::mem::take(&mut editor.view_dirty) {
+            self.camera
+                .set_lonlat_deg(editor.view_lon_deg, editor.view_lat_deg);
+            self.camera.set_tilt_deg(editor.view_tilt_deg);
+            self.camera.set_zoom(editor.view_zoom);
+        }
+        editor.view_lon_deg = (self.camera.lon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
+        editor.view_lat_deg = self.camera.lat.to_degrees();
+        editor.view_tilt_deg = self.camera.tilt.to_degrees();
+        editor.view_zoom = self.camera.zoom_factor();
+    }
+
     /// 把导出任务丢到后台线程。
     ///
     /// 高度场是 `Arc<HeightField>`，线程拿的是一份只读共享，不复制、不加锁。
@@ -713,6 +751,38 @@ impl Session {
         if std::mem::take(&mut editor.reset_view) {
             self.reset_camera(editor);
         }
+        if std::mem::take(&mut editor.reset_north) {
+            self.camera.reset_north();
+        }
+
+        // 自动化截图：`FPE_VIEW="经度,纬度,俯仰,距离"` 只在启动后套用一次。
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static APPLIED: AtomicBool = AtomicBool::new(false);
+            if !APPLIED.swap(true, Ordering::Relaxed) {
+                if let Some((lon, lat, tilt, zoom)) = demo_view() {
+                    editor.view_lon_deg = lon;
+                    editor.view_lat_deg = lat;
+                    editor.view_tilt_deg = tilt;
+                    editor.view_zoom = zoom;
+                    editor.view_dirty = true;
+                }
+                if let Some(tool) = demo_tool() {
+                    editor.tool = tool;
+                }
+                let (radius, strength) = demo_brush();
+                if let Some(r) = radius {
+                    editor.brush.radius_m = r;
+                }
+                if let Some(s) = strength {
+                    editor.brush.strength = s;
+                }
+            }
+        }
+
+        // 上一帧界面里的视角滑块：先落到相机上，拾取/光标这一帧才跟得上。
+        self.sync_view(editor);
 
         // 撤销/重做：领域层换好 CPU 数据，这里只负责把脏矩形重新传上 GPU。
         if std::mem::take(&mut editor.undo_requested) {
@@ -802,6 +872,9 @@ impl Session {
 
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
+
+        // 界面里的视角滑块在本帧生效，再把相机状态回写给状态栏/滑块显示。
+        self.sync_view(editor);
 
         let paint_jobs = self
             .egui_ctx
@@ -977,5 +1050,52 @@ fn demo_cursor() -> Option<(f32, f32)> {
         let raw = std::env::var("FPE_CURSOR").ok()?;
         let (x, y) = raw.split_once(',')?;
         Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    })
+}
+
+/// `FPE_VIEW="经度,纬度,俯仰,距离"`：启动后套用一次视角，用于自动化截图。
+#[cfg(debug_assertions)]
+fn demo_view() -> Option<(f32, f32, f32, f32)> {
+    use std::sync::OnceLock;
+    static VIEW: OnceLock<Option<(f32, f32, f32, f32)>> = OnceLock::new();
+    *VIEW.get_or_init(|| {
+        let raw = std::env::var("FPE_VIEW").ok()?;
+        let mut it = raw.split(',');
+        let mut next = || it.next()?.trim().parse::<f32>().ok();
+        Some((next()?, next()?, next()?, next()?))
+    })
+}
+
+/// `FPE_TOOL=<名字>`：启动时选中指定笔刷，用于自动化截图复验新工具。
+#[cfg(debug_assertions)]
+fn demo_tool() -> Option<crate::edit::Tool> {
+    use crate::edit::Tool;
+    use std::sync::OnceLock;
+    static TOOL: OnceLock<Option<Tool>> = OnceLock::new();
+    *TOOL.get_or_init(|| {
+        let name = std::env::var("FPE_TOOL").ok()?;
+        let name = name.trim().to_ascii_lowercase();
+        Tool::ALL
+            .into_iter()
+            .find(|t| t.debug_name() == name)
+            .or_else(|| {
+                eprintln!("[tool] 未知的 FPE_TOOL: {name}");
+                None
+            })
+    })
+}
+
+/// `FPE_BRUSH="半径米,强度"`：启动时设置笔刷参数，用于自动化截图。
+#[cfg(debug_assertions)]
+fn demo_brush() -> (Option<f32>, Option<f32>) {
+    use std::sync::OnceLock;
+    static PARAMS: OnceLock<(Option<f32>, Option<f32>)> = OnceLock::new();
+    *PARAMS.get_or_init(|| {
+        let Some(raw) = std::env::var("FPE_BRUSH").ok() else {
+            return (None, None);
+        };
+        let mut it = raw.split(',');
+        let mut next = || it.next().and_then(|v| v.trim().parse::<f32>().ok());
+        (next(), next())
     })
 }

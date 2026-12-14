@@ -47,10 +47,23 @@ pub struct Editor {
     pub frame_ms: f32,
     /// 光标命中处的地表海拔（米）；`None` 表示鼠标不在星球上。
     pub hover_elev_m: Option<f32>,
+    // --- 视角（与 `render::OrbitCamera` 双向同步，单位：度 / 星球半径）---
+    /// 视点经度。
+    pub view_lon_deg: f32,
+    /// 视点纬度。
+    pub view_lat_deg: f32,
+    /// 俯仰：0 = 正上方俯视。
+    pub view_tilt_deg: f32,
+    /// 相机距离（几个星球半径）。
+    pub view_zoom: f32,
+    /// 界面上的视角滑块被改过，需要写回相机（每帧开头 / 结尾各消费一次）。
+    pub view_dirty: bool,
     /// 请求重新生成地形（每帧开头消费）。
     pub regenerate: bool,
     /// 请求重置视角。
     pub reset_view: bool,
+    /// 请求回正：俯仰归零、正北朝上（位置不变）。
+    pub reset_north: bool,
     /// 请求撤销/重做上一步笔画（每帧开头消费）。
     pub undo_requested: bool,
     pub redo_requested: bool,
@@ -84,8 +97,15 @@ impl Default for Editor {
             gen_on_gpu: false,
             frame_ms: 0.0,
             hover_elev_m: None,
+            // 与 `OrbitCamera::default()` 保持一致：lon = 90° - 34.4°，lat = 20°
+            view_lon_deg: 55.6,
+            view_lat_deg: 20.05,
+            view_tilt_deg: 0.0,
+            view_zoom: 3.2,
+            view_dirty: false,
             regenerate: false,
             reset_view: false,
+            reset_north: false,
             undo_requested: false,
             redo_requested: false,
             undo: UndoStack::default(),
@@ -119,6 +139,17 @@ mod tests {
         assert_eq!(e.display_res, 2048);
         assert_eq!(e.export_res, DEFAULT_FACE_RES);
         assert_eq!(e.planet_radius_m, DEFAULT_PLANET_RADIUS_M);
+    }
+
+    #[test]
+    fn default_view_matches_the_camera_default() {
+        // 面板上显示的初值必须就是相机初值，否则第一帧滑块会「跳」到另一个视角。
+        let e = Editor::default();
+        let c = crate::render::camera::OrbitCamera::default();
+        assert!((e.view_lon_deg - c.lon.to_degrees()).abs() < 0.1);
+        assert!((e.view_lat_deg - c.lat.to_degrees()).abs() < 0.1);
+        assert!((e.view_tilt_deg - c.tilt.to_degrees()).abs() < 0.1);
+        assert!((e.view_zoom - c.distance / c.planet_radius).abs() < 1e-3);
     }
 
     #[test]

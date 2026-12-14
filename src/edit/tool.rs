@@ -6,23 +6,42 @@
 /// 当前选中的地形工具。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
+    /// 抬升
     Raise,
+    /// 降低
     Lower,
+    /// 平滑（3×3 邻域）
     Smooth,
+    /// 压平到起笔高度
     Flatten,
+    /// 沿起笔切向拉出坡度
     Slope,
+    /// 峡谷下切（边缘陡、底部平）
     Canyon,
+    /// 噪波起伏（对称加减，做粗糙度）
+    Noise,
+    /// 山脊（只加不减，做尖锐山脊）
+    Ridge,
+    /// 环形山（中心凹陷 + 环状隆起）
+    Crater,
+    /// 阶地（把高度吸附到阶梯上）
+    Terrace,
+    /// 河流（矢量折线，尚未改高度场）
     River,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 7] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Raise,
         Tool::Lower,
         Tool::Smooth,
         Tool::Flatten,
         Tool::Slope,
         Tool::Canyon,
+        Tool::Noise,
+        Tool::Ridge,
+        Tool::Crater,
+        Tool::Terrace,
         Tool::River,
     ];
 
@@ -35,16 +54,63 @@ impl Tool {
             Tool::Flatten => "tool.flatten",
             Tool::Slope => "tool.slope",
             Tool::Canyon => "tool.canyon",
+            Tool::Noise => "tool.noise",
+            Tool::Ridge => "tool.ridge",
+            Tool::Crater => "tool.crater",
+            Tool::Terrace => "tool.terrace",
             Tool::River => "tool.river",
         }
     }
 
     /// 该工具是否已经在 `apply_dab` 里实现。
     ///
-    /// `River` 走矢量折线（M5），不直接改高度场。
+    /// `River` 走矢量折线，不直接改高度场。
     pub fn sculpts_height(self) -> bool {
         !matches!(self, Tool::River)
     }
+
+    /// 稳定的英文短名（小写），给自动化开关 `FPE_TOOL` 用。
+    ///
+    /// 不能用 `label_key()` 的后缀：那是界面文案的键，改文案时可能一起变。
+    pub fn debug_name(self) -> &'static str {
+        match self {
+            Tool::Raise => "raise",
+            Tool::Lower => "lower",
+            Tool::Smooth => "smooth",
+            Tool::Flatten => "flatten",
+            Tool::Slope => "slope",
+            Tool::Canyon => "canyon",
+            Tool::Noise => "noise",
+            Tool::Ridge => "ridge",
+            Tool::Crater => "crater",
+            Tool::Terrace => "terrace",
+            Tool::River => "river",
+        }
+    }
+
+    /// 界面分组，用来在长列表里插分隔线。
+    pub fn group(self) -> ToolGroup {
+        match self {
+            Tool::Raise | Tool::Lower | Tool::Smooth | Tool::Flatten | Tool::Slope => {
+                ToolGroup::Height
+            }
+            Tool::Canyon | Tool::Noise | Tool::Ridge | Tool::Crater | Tool::Terrace => {
+                ToolGroup::Detail
+            }
+            Tool::River => ToolGroup::Vector,
+        }
+    }
+}
+
+/// 工具在界面上的分组。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolGroup {
+    /// 基础高度：抬升、降低、平滑、压平、坡度
+    Height,
+    /// 细节塑造：峡谷、噪波、山脊、环形山、阶地
+    Detail,
+    /// 矢量要素：河流
+    Vector,
 }
 
 #[cfg(test)]
@@ -62,6 +128,39 @@ mod tests {
     fn only_river_skips_height_sculpting() {
         for tool in Tool::ALL {
             assert_eq!(tool.sculpts_height(), tool != Tool::River);
+        }
+    }
+
+    #[test]
+    fn groups_are_contiguous_in_the_list() {
+        // 界面靠「分组变化」插分隔线，分组必须连续出现，否则会插出多条线。
+        let mut seen = Vec::new();
+        for tool in Tool::ALL {
+            let g = tool.group();
+            if seen.last() != Some(&g) {
+                assert!(!seen.contains(&g), "{:?} 分组被拆成了两段", g);
+                seen.push(g);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_count_is_stable() {
+        assert_eq!(Tool::ALL.len(), 11);
+        assert_eq!(Tool::ALL.iter().filter(|t| t.sculpts_height()).count(), 10);
+    }
+
+    #[test]
+    fn debug_names_are_unique_and_lowercase() {
+        let mut seen = Vec::new();
+        for tool in Tool::ALL {
+            let name = tool.debug_name();
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase()),
+                "{name} 不是小写 ASCII"
+            );
+            assert!(!seen.contains(&name), "调试名重复: {name}");
+            seen.push(name);
         }
     }
 }
