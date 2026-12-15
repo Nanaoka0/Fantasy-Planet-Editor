@@ -168,6 +168,7 @@ impl Session {
         let mut camera = OrbitCamera::default();
         camera.planet_radius = editor.planet_radius_m;
         camera.distance = editor.planet_radius_m * 3.2;
+        camera.viewport_h = height as f32;
 
         let mut session = Self {
             window,            surface,
@@ -219,6 +220,8 @@ impl Session {
         }
         self.config.width = width;
         self.config.height = height;
+        // 拖动灵敏度按视口高度换算，窗口一变就要更新。
+        self.camera.viewport_h = height as f32;
         self.surface.configure(&self.device, &self.config);
         self.planet.resize(&self.device, width, height);
     }
@@ -784,6 +787,33 @@ impl Session {
         // 上一帧界面里的视角滑块：先落到相机上，拾取/光标这一帧才跟得上。
         self.sync_view(editor);
 
+        // 自动化验证：`FPE_DRAG="dx,dy"` 启动后套用一次模拟拖动，
+        // 走的是真实拖动同一个 `orbit`，但不需要碰真鼠标。
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static APPLIED: AtomicBool = AtomicBool::new(false);
+            if !APPLIED.swap(true, Ordering::Relaxed) {
+                if let Some((dx, dy)) = demo_drag() {
+                    let before = self.camera.target();
+                    self.camera.orbit(dx, dy);
+                    let deg = before
+                        .dot(self.camera.target())
+                        .clamp(-1.0, 1.0)
+                        .acos()
+                        .to_degrees();
+                    println!(
+                        "[drag] dx={dx} dy={dy} sens={:.5} rad/px（{:.3}°/px）\
+                         -> lon={:.2} lat={:.2}，地面走了 {deg:.2}°",
+                        self.camera.drag_sens(),
+                        self.camera.drag_sens().to_degrees(),
+                        self.camera.lon.to_degrees(),
+                        self.camera.lat.to_degrees(),
+                    );
+                }
+            }
+        }
+
         // 撤销/重做：领域层换好 CPU 数据，这里只负责把脏矩形重新传上 GPU。
         if std::mem::take(&mut editor.undo_requested) {
             if let Some(field) = Arc::get_mut(&mut self.heights) {
@@ -1048,6 +1078,21 @@ fn demo_cursor() -> Option<(f32, f32)> {
     static POS: OnceLock<Option<(f32, f32)>> = OnceLock::new();
     *POS.get_or_init(|| {
         let raw = std::env::var("FPE_CURSOR").ok()?;
+        let (x, y) = raw.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    })
+}
+
+/// `FPE_DRAG="dx,dy"`：启动后套用一次模拟拖动（仅 debug 构建）。
+///
+/// 走的是 `CursorMoved` 里同一个 `OrbitCamera::orbit`，但不依赖窗口焦点、
+/// 指针捕获和真实光标位置——自动化验证不必去抢用户鼠标。
+#[cfg(debug_assertions)]
+fn demo_drag() -> Option<(f32, f32)> {
+    use std::sync::OnceLock;
+    static DRAG: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    *DRAG.get_or_init(|| {
+        let raw = std::env::var("FPE_DRAG").ok()?;
         let (x, y) = raw.split_once(',')?;
         Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
     })

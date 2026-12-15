@@ -131,14 +131,19 @@ impl ApplicationHandler for App {
                 self.last_mouse = Some((position.x, position.y));
             }
             WindowEvent::CursorLeft { .. } => {
+                // 拖着拖着把鼠标甩出窗口（或切到别的窗口）再回来，
+                // 保留旧锚点会让回来后的第一帧吃到几百像素的 dx，视角直接跳走。
+                self.last_mouse = None;
                 session.clear_cursor();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if button == MouseButton::Right {
-                    self.right_down = pressed;
+                    // 在面板上按右键（拖滑块、开菜单）不是转视角：
+                    // 否则「在界面上按下、移进视口」会直接开始旋转。
+                    self.right_down = pressed && !consumed;
                     // 重新按下时清掉"上一位置"，避免第一帧跳一大段
-                    if pressed {
+                    if self.right_down {
                         self.last_mouse = None;
                     }
                 } else if button == MouseButton::Left {

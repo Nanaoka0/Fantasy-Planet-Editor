@@ -30,8 +30,15 @@ const MAX_TILT: f32 = 80.0 * std::f32::consts::PI / 180.0;
 const MIN_ZOOM: f32 = 1.005;
 /// 最远距离 = 30 个星球半径。
 const MAX_ZOOM: f32 = 30.0;
-/// 拖动灵敏度（弧度 / 像素）。
-const DRAG_SENS: f32 = 0.005;
+/// 拖动灵敏度的上限（弧度 / 像素）= 0.25°/px。
+///
+/// 远景（> 6 个星球半径）时「抓住地面」换算出来的灵敏度会超过这个值，
+/// 那时整个星球在画面里只有几十像素，按比例算会一划转半圈以上。
+const MAX_DRAG_SENS: f32 = 0.25 * std::f32::consts::PI / 180.0;
+/// 默认视口高度（物理像素）。窗口 resize 时会被真实值覆盖。
+const DEFAULT_VIEWPORT_H: f32 = 900.0;
+/// 一格滚轮把视点拉向光标的最大角度：0.14 rad ≈ 8°。
+const MAX_ZOOM_PULL: f32 = 0.14;
 /// 滚轮灵敏度：一格约 22%。
 const WHEEL_SENS: f32 = 0.25;
 
@@ -52,6 +59,8 @@ pub struct OrbitCamera {
     pub fov_y: f32,
     /// 星球半径，用于限制缩放范围与近裁面。
     pub planet_radius: f32,
+    /// 视口高度（物理像素）。拖动灵敏度按它换算成「地面跟着手走」的速度。
+    pub viewport_h: f32,
 }
 
 impl Default for OrbitCamera {
@@ -65,6 +74,7 @@ impl Default for OrbitCamera {
             distance: 3.2,
             fov_y: 45.0_f32.to_radians(),
             planet_radius: 1.0,
+            viewport_h: DEFAULT_VIEWPORT_H,
         }
     }
 }
@@ -187,31 +197,74 @@ impl OrbitCamera {
         self.tilt = tilt_deg.to_radians().clamp(0.0, MAX_TILT);
     }
 
+    /// 拖动时「每像素走多少弧度」。
+    ///
+    /// 谷歌地球的手感是**抓住地面**：光标下的地表点跟着手走。屏幕上 1 像素
+    /// 在目标点所在深度对应多少世界距离，就沿球面走多少：
+    ///
+    /// ```text
+    /// 世界 / 像素 = 2 · (distance − R) · tan(fov/2) / 视口高度
+    /// 弧度 / 像素 = 世界 / 像素 / R
+    /// ```
+    ///
+    /// 这必须和缩放挂钩：贴着地面（1.005 R）时世界/像素只有远景的 1/40，
+    /// 用固定灵敏度的话滚一格滚轮就快 40 倍，画面直接「跳」到另一个大陆。
+    /// 上限只是防止拉到 30 R 时一划转半圈。
+    pub fn drag_sens(&self) -> f32 {
+        let r = self.planet_radius.max(1e-6);
+        let standoff = (self.distance - r).max(r * 1e-4);
+        let h = self.viewport_h.max(1.0);
+        let world_per_px = 2.0 * standoff * (self.fov_y * 0.5).tan() / h;
+        (world_per_px / r).clamp(1e-6, MAX_DRAG_SENS)
+    }
+
+    /// 目标点处的「东」单位切向量。
+    pub fn east(&self) -> Vec3 {
+        let (sl, cl) = self.lon.sin_cos();
+        Vec3::new(-sl, 0.0, cl)
+    }
+
     /// 拖动旋转：`dx, dy` 是像素位移。
     ///
     /// 横向转经度（像拨动地球仪），纵向转纬度。都作用于**视点**，
     /// 所以画面里的地表会跟着鼠标走，方向和谷歌地球一致。
     ///
     /// 先把屏幕位移旋回「东/北」坐标：转方位之后屏幕右方不再是正东，
-    /// 不补偿的话斜着拖会往斜方向跑。经度还要除以 `cos(lat)`，
-    /// 否则在高纬度处横向拖动会快出十倍。
+    /// 不补偿的话斜着拖会往斜方向跑。
+    ///
+    /// 位移是在**目标点的切平面**里走一步再归一到球面（沿大圆），
+    /// 不是简单地给经度除以 `cos(lat)`：后者在 ±85° 放大 11 倍，
+    /// 极区横着拖一下经度就飞出去几百度（M5.5 踩坑）。大圆位移没有奇点，
+    /// 高纬度处仍然是「同样的像素走同样的地面距离」。
     pub fn orbit(&mut self, dx: f32, dy: f32) {
+        let sens = self.drag_sens();
         let (sb, cb) = self.bearing.sin_cos();
-        let east = dx * cb + dy * sb;
-        let north = -dx * sb + dy * cb;
-        let cos_lat = self.lat.cos().max(0.05);
-        self.lon = wrap_pi(self.lon + east * DRAG_SENS / cos_lat);
-        self.lat = (self.lat + north * DRAG_SENS).clamp(-MAX_LAT, MAX_LAT);
+        let east = (dx * cb + dy * sb) * sens;
+        let north = (-dx * sb + dy * cb) * sens;
+        if east == 0.0 && north == 0.0 {
+            return;
+        }
+        let n = self.target();
+        let north_dir = self.north();
+        let moved = n + self.east() * east + north_dir * north;
+        let moved = moved.normalize_or_zero();
+        if moved == Vec3::ZERO {
+            return;
+        }
+        let (lon, lat) = lat_lon_of(moved);
+        self.lon = wrap_pi(lon);
+        self.lat = lat.clamp(-MAX_LAT, MAX_LAT);
     }
 
     /// 拖动俯仰：向下拖贴近地平线，向上拖回到正上方。
     pub fn tilt_by(&mut self, dy: f32) {
-        self.tilt = (self.tilt + dy * DRAG_SENS).clamp(0.0, MAX_TILT);
+        // 俯仰用固定灵敏度：它和「地面跟手」无关，是给镜头找角度用的。
+        self.tilt = (self.tilt + dy * 0.005).clamp(0.0, MAX_TILT);
     }
 
     /// 拖动旋转方位（罗盘）。
     pub fn bearing_by(&mut self, dx: f32) {
-        self.bearing = wrap_pi(self.bearing + dx * DRAG_SENS);
+        self.bearing = wrap_pi(self.bearing + dx * 0.005);
     }
 
     /// 滚轮缩放。`delta` 为正表示放大（拉近）。
@@ -224,30 +277,48 @@ impl OrbitCamera {
         self.distance = d;
     }
 
-    /// 朝光标下的地表点缩放：放大时视点向该点靠拢，缩小时离开。
+    /// 朝光标下的地表点缩放：放大时视点向该点靠拢。
     ///
     /// 这是谷歌地球最顺手的细节——滚轮指着哪儿就放大哪儿，
-    /// 不用先旋转再缩放。
+    /// 不用先旋转再缩放。缩小（`delta < 0`）时视点原地不动：
+    /// 往后退的时候把视点也往外拽，手感是「被甩开」，反而不稳。
+    ///
+    /// 拉近的**步长上限**（`MAX_ZOOM_PULL`）不能省：远景时光标可能在
+    /// 70° 以外，按比例拉会让一格滚轮把视点甩过 20°，看上去就是「跳」。
     pub fn zoom_toward(&mut self, delta: f32, cursor: Option<Vec3>) {
         let before = self.zoom_factor();
         self.zoom(delta);
         let Some(dir) = cursor else {
             return;
         };
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return;
+        }
         let after = self.zoom_factor();
         if before <= 0.0 || after <= 0.0 {
             return;
         }
-        // 放大时 after < before，比例为正，视点向光标靠拢。
-        let blend = ((1.0 - after / before) * 1.5).clamp(-0.5, 0.5);
-        if blend.abs() < 1e-4 {
+        let n = self.target();
+        let ang = n.dot(dir).clamp(-1.0, 1.0).acos();
+        if ang < 1e-5 {
             return;
         }
-        let (cursor_lon, cursor_lat) = lat_lon_of(dir);
-        // 夹到可用的纬度范围，避免滚轮把视点顶到极点
-        let cursor_lat = cursor_lat.clamp(-MAX_LAT, MAX_LAT);
-        self.lat += (cursor_lat - self.lat) * blend;
-        self.lon = wrap_pi(self.lon + wrap_pi(cursor_lon - self.lon) * blend);
+        // 放大时 after < before，比例为正，视点向光标靠拢。
+        let pull = (1.0 - after / before) * 2.0;
+        let step = (ang * pull).clamp(-MAX_ZOOM_PULL, MAX_ZOOM_PULL);
+        let t = (step / ang).clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return;
+        }
+        // 沿大圆朝光标走 t（nlerp 足够：单步最大 8°）。
+        let moved = (n * (1.0 - t) + dir * t).normalize_or_zero();
+        if moved == Vec3::ZERO {
+            return;
+        }
+        let (lon, lat) = lat_lon_of(moved);
+        self.lon = wrap_pi(lon);
+        self.lat = lat.clamp(-MAX_LAT, MAX_LAT);
     }
 
     /// 回正：俯仰归零、罗盘归正北，经纬度保持不变。
@@ -425,10 +496,73 @@ mod tests {
             d_high > d_low * 3.0,
             "高纬度的经度应当走得更多（地面距离相同）：{d_low} vs {d_high}"
         );
-        // 地面距离（乘以 cos lat）要基本一致
+        // 地面距离（乘以 cos lat）要基本一致。沿大圆走时纬度会略降，
+        // 所以用 5% 的相对误差，而不是严格相等。
         let ground_low = d_low * low.lat.cos();
         let ground_high = d_high * high.lat.cos();
-        assert!((ground_low - ground_high).abs() < 1e-4);
+        assert!(
+            (ground_low - ground_high).abs() < ground_low * 0.05,
+            "地面距离不一致：{ground_low} vs {ground_high}"
+        );
+    }
+
+    /// 拖动灵敏度必须跟着缩放走：贴地时一像素只走几十米，远景才走十几公里。
+    ///
+    /// 这正是「视角乱跳」的根因：旧版固定 0.005 rad/px，
+    /// 贴到 1.005 R 时拖 40 px 就把视点甩过 12°（1300 km）。
+    #[test]
+    fn drag_sensitivity_follows_the_zoom_level() {
+        let mut c = camera(0.0, 0.0);
+        c.planet_radius = 6371.0;
+        c.viewport_h = 900.0;
+        c.distance = 6371.0 * 3.2;
+        let wide = c.drag_sens();
+        c.distance = 6371.0 * MIN_ZOOM;
+        let close = c.drag_sens();
+        assert!(
+            close < wide / 20.0,
+            "贴地时的拖动灵敏度没有跟着缩小：远景 {wide} 贴地 {close}"
+        );
+
+        // 贴地拖 100 px：地面只该走几百米（< 0.5°）
+        let mut c = camera(0.0, 0.0);
+        c.planet_radius = 6371.0;
+        c.viewport_h = 900.0;
+        c.distance = 6371.0 * MIN_ZOOM;
+        let start = c.target();
+        c.orbit(100.0, 0.0);
+        let deg = start.dot(c.target()).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(deg < 0.5, "贴地拖 100 px 走了 {deg}°，太远");
+    }
+
+    /// 极区横向拖动不能失控：旧版的 `/cos(lat)` 在 84° 把灵敏度放大 9 倍，
+    /// 拖 200 px 经度转了 650°（绕了两圈），看上去就是视角在乱转。
+    #[test]
+    fn dragging_never_spins_at_the_poles() {
+        let mut c = camera(84f32.to_radians(), 0.0);
+        c.planet_radius = 6371.0;
+        c.distance = 6371.0 * 3.2;
+        c.viewport_h = 900.0;
+        let start = c.target();
+        c.orbit(200.0, 0.0);
+        let deg = start.dot(c.target()).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(deg < 100.0, "极区拖 200 px 转了 {deg}°，仍然在乱转");
+        assert!(c.lat <= 84f32.to_radians() + 1e-4, "极区横向拖动把纬度顶上去了");
+    }
+
+    /// 一格滚轮把视点拉向光标的角度要有上限：远景时光标可能在 70° 以外，
+    /// 按比例拉会一格甩过 20°，看上去就是「跳」。
+    #[test]
+    fn one_wheel_notch_pulls_at_most_eight_degrees() {
+        let mut c = camera(0.0, 0.0);
+        c.planet_radius = 6371.0;
+        c.distance = 6371.0 * 3.2;
+        let far = Vec3::new(70f32.to_radians().cos(), 0.0, 70f32.to_radians().sin());
+        let start = c.target();
+        c.zoom_toward(1.0, Some(far));
+        let deg = start.dot(c.target()).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(deg <= MAX_ZOOM_PULL.to_degrees() + 0.01, "一格滚轮跳了 {deg}°");
+        assert!(deg > 1.0, "一格滚轮几乎没动，缩放焦点失效了");
     }
 
     /// 回正后：屏幕上方就是正北。

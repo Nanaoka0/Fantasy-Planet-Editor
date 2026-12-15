@@ -4,7 +4,12 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-/// 窗口抓图辅助：调整客户区尺寸，然后用 PrintWindow（被遮挡也能抓到内容）存成 PNG。
+/// Window capture helper.
+///
+/// Deliberately does **not** touch the real mouse cursor or the foreground
+/// window: screenshots are taken with PrintWindow (so they work while the
+/// editor is covered), and the editor's own brush cursor is positioned by the
+/// app itself (`FPE_CURSOR`), not by moving the pointer.
 public class Cap32
 {
     [DllImport("user32.dll")]
@@ -17,13 +22,17 @@ public class Cap32
     static extern bool GetWindowRect(IntPtr h, out RECT r);
 
     [DllImport("user32.dll")]
-    static extern bool MoveWindow(IntPtr h, int x, int y, int cx, int cy, bool repaint);
-
-    [DllImport("user32.dll")]
     static extern bool ClientToScreen(IntPtr h, ref POINT p);
 
     [DllImport("user32.dll")]
-    static extern bool SetCursorPos(int x, int y);
+    static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+    const uint SWP_NOZORDER = 0x0004;
+    const uint SWP_NOACTIVATE = 0x0010;
+    const uint SWP_NOMOVE = 0x0002;
+    const uint SWP_NOSIZE = 0x0001;
+
+    static readonly IntPtr HWND_BOTTOM = (IntPtr)1;
 
     public struct RECT
     {
@@ -39,8 +48,9 @@ public class Cap32
         public int Y;
     }
 
-    public static string Shoot(IntPtr hwnd, int clientW, int clientH, string path,
-        int mouseX = -1, int mouseY = -1)
+    /// Resize the client area to clientW x clientH without activating or
+    /// raising the window.
+    public static void Resize(IntPtr hwnd, int clientW, int clientH)
     {
         RECT wr;
         RECT cr;
@@ -50,34 +60,27 @@ public class Cap32
         int frameW = (wr.Right - wr.Left) - (cr.Right - cr.Left);
         int frameH = (wr.Bottom - wr.Top) - (cr.Bottom - cr.Top);
 
-        MoveWindow(hwnd, 40, 40, clientW + frameW, clientH + frameH, true);
-        Thread.Sleep(300);
+        SetWindowPos(hwnd, IntPtr.Zero, wr.Left, wr.Top,
+            clientW + frameW, clientH + frameH,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
-        // 需要验证「笔刷光标」时，把鼠标移到客户区内的指定位置。
-        // 真人手边的鼠标会把它抢走，所以等待期间反复钉住。
-        if (mouseX >= 0 && mouseY >= 0)
-        {
-            POINT target = new POINT();
-            target.X = mouseX;
-            target.Y = mouseY;
-            ClientToScreen(hwnd, ref target);
-            for (int i = 0; i < 30; i++)
-            {
-                SetCursorPos(target.X, target.Y);
-                Thread.Sleep(50);
-            }
-        }
-        else
-        {
-            Thread.Sleep(1500);
-        }
+    /// Push the window to the bottom of the z-order: screenshots and scripted
+    /// runs never cover the user's work.
+    public static void SendToBottom(IntPtr hwnd)
+    {
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 
+    /// Capture the window even when it is covered by other windows.
+    public static string Capture(IntPtr hwnd, string path)
+    {
+        RECT wr;
+        RECT cr;
         GetWindowRect(hwnd, out wr);
         GetClientRect(hwnd, out cr);
 
-        // PrintWindow 从窗口左上角开始画「整窗」（含标题栏和边框），
-        // 之前按客户区尺寸建位图，内容整体下移一整个标题栏高度、底部被裁掉。
-        // 现在按整窗尺寸建位图，再裁出客户区。
         int winW = Math.Max(wr.Right - wr.Left, 1);
         int winH = Math.Max(wr.Bottom - wr.Top, 1);
 
@@ -88,7 +91,7 @@ public class Cap32
 
         int w = Math.Max(cr.Right - cr.Left, 1);
         int ht = Math.Max(cr.Bottom - cr.Top, 1);
-        // 裁剪框必须落在位图内，否则 Clone 会抛异常。
+        // The crop must stay inside the bitmap or Clone throws.
         w = Math.Min(w, winW - offX);
         ht = Math.Min(ht, winH - offY);
 
@@ -109,5 +112,19 @@ public class Cap32
                 }
             }
         }
+    }
+
+    /// Resize, let the frames settle, then capture. `mouseX/mouseY` are kept
+    /// for call-site compatibility; the app positions its own brush cursor
+    /// from `FPE_CURSOR`, so nothing is posted or moved here.
+    public static string Shoot(IntPtr hwnd, int clientW, int clientH, string path,
+        int mouseX = -1, int mouseY = -1)
+    {
+        Resize(hwnd, clientW, clientH);
+        Thread.Sleep(300);
+        // Second pass: the frame size can settle after the first MoveWindow.
+        Resize(hwnd, clientW, clientH);
+        Thread.Sleep(mouseX >= 0 && mouseY >= 0 ? 1200 : 1500);
+        return Capture(hwnd, path);
     }
 }
