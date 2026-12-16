@@ -814,6 +814,23 @@ impl Session {
             }
         }
 
+        // 自动化验证：`FPE_PAN="dx,dy"` 启动后套用一次模拟平移（中键拖动同一个入口）。
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static APPLIED: AtomicBool = AtomicBool::new(false);
+            if !APPLIED.swap(true, Ordering::Relaxed) {
+                if let Some((dx, dy)) = demo_pan() {
+                    self.camera.pan_by(dx, dy);
+                    println!(
+                        "[pan] dx={dx} dy={dy} -> pan=({:.1}°, {:.1}°)",
+                        self.camera.pan_x.to_degrees(),
+                        self.camera.pan_y.to_degrees(),
+                    );
+                }
+            }
+        }
+
         // 撤销/重做：领域层换好 CPU 数据，这里只负责把脏矩形重新传上 GPU。
         if std::mem::take(&mut editor.undo_requested) {
             if let Some(field) = Arc::get_mut(&mut self.heights) {
@@ -1093,6 +1110,21 @@ fn demo_drag() -> Option<(f32, f32)> {
     static DRAG: OnceLock<Option<(f32, f32)>> = OnceLock::new();
     *DRAG.get_or_init(|| {
         let raw = std::env::var("FPE_DRAG").ok()?;
+        let (x, y) = raw.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    })
+}
+
+/// `FPE_PAN="dx,dy"`：启动后套用一次模拟平移（仅 debug 构建）。
+///
+/// 与中键拖动走同一个 `OrbitCamera::pan_by`：目标点离开屏幕中央，
+/// 用于验证「中心不再锁死在地面」以及抬头看天的效果。
+#[cfg(debug_assertions)]
+fn demo_pan() -> Option<(f32, f32)> {
+    use std::sync::OnceLock;
+    static PAN: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    *PAN.get_or_init(|| {
+        let raw = std::env::var("FPE_PAN").ok()?;
         let (x, y) = raw.split_once(',')?;
         Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
     })

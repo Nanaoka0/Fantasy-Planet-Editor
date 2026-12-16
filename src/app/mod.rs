@@ -35,6 +35,7 @@ pub struct App {
     egui_ctx: egui::Context,
     last_mouse: Option<(f64, f64)>,
     right_down: bool,
+    middle_down: bool,
     /// 键盘修饰键状态（Ctrl+Z / Ctrl+Y 撤销重做要用）。
     modifiers: winit::keyboard::ModifiersState,
 }
@@ -51,6 +52,7 @@ impl App {
             egui_ctx,
             last_mouse: None,
             right_down: false,
+            middle_down: false,
             modifiers: winit::keyboard::ModifiersState::empty(),
         }
     }
@@ -113,18 +115,23 @@ impl ApplicationHandler for App {
                 } else {
                     session.set_cursor(position.x as f32, position.y as f32);
                 }
-                if !consumed && self.right_down {
+                if !consumed && (self.right_down || self.middle_down) {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
-                        // 和谷歌地球一致：拖动地球；Shift 上下俯仰；Ctrl 左右转罗盘。
-                        use winit::keyboard::ModifiersState as M;
-                        if self.modifiers.contains(M::SHIFT) {
-                            session.camera.tilt_by(dy);
-                        } else if self.modifiers.contains(M::CONTROL) {
-                            session.camera.bearing_by(dx);
+                        if self.middle_down {
+                            // 中键拖动 = 平移视线：目标点离开屏幕中央，可以抬头看天。
+                            session.camera.pan_by(dx, dy);
                         } else {
-                            session.camera.orbit(dx, dy);
+                            // 和谷歌地球一致：拖动地球；Shift 上下俯仰；Ctrl 左右滚转。
+                            use winit::keyboard::ModifiersState as M;
+                            if self.modifiers.contains(M::SHIFT) {
+                                session.camera.tilt_by(dy);
+                            } else if self.modifiers.contains(M::CONTROL) {
+                                session.camera.bearing_by(dx);
+                            } else {
+                                session.camera.orbit(dx, dy);
+                            }
                         }
                     }
                 }
@@ -144,6 +151,12 @@ impl ApplicationHandler for App {
                     self.right_down = pressed && !consumed;
                     // 重新按下时清掉"上一位置"，避免第一帧跳一大段
                     if self.right_down {
+                        self.last_mouse = None;
+                    }
+                } else if button == MouseButton::Middle {
+                    // 中键拖动 = 平移视线（目标点不再被钉在屏幕中央）。
+                    self.middle_down = pressed && !consumed;
+                    if self.middle_down {
                         self.last_mouse = None;
                     }
                 } else if button == MouseButton::Left {

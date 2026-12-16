@@ -1,18 +1,19 @@
-//! 轨道相机：像谷歌地球那样绕星球旋转、俯仰、旋转方位、缩放。
+//! 自由轨道相机：像谷歌地球那样绕星球旋转、俯仰、滚转、平移、缩放。
 //!
 //! # 模型
 //!
-//! 相机绕**地面目标点**（`lon` / `lat` 对应的地表点）运动，目标点永远在屏幕中央：
-//! 它沿一条以目标点为圆心、半径 `distance - 星球半径` 的圆弧升降，
-//! 位置由三个角度决定：
+//! 相机绕**地面目标点**（`lon` / `lat` 对应的地表点）运动，位置由三个角度决定：
 //!
-//!  - `lon` / `lat`：目标点的经纬度；
-//!  - `tilt`：从目标点正上方（0）向地平线倾斜的角度；
-//!  - `bearing`：整个视野绕视线的旋转，0 = 正北朝上。
+//!  - `lon` / `lat`：目标点的经纬度（不再夹紧，可以拖过南北极）；
+//!  - `tilt`：从目标点正上方（0）向地平线倾斜的角度（90° = 平视地平线）；
+//!  - `bearing`：整个视野绕视线的旋转，0 = 正北朝上（不限制，可以歪头）。
 //!
-//! 这样「正北朝上」是一个**可判定、可重置**的状态
-//! （`tilt == 0 && bearing == 0`），回正按钮只需要把它清零；
-//! 也不会像累积四元数那样在长时间拖动后慢慢滚转。
+//! 朝向还有两个**视线偏移** `pan_x` / `pan_y`：让目标点离开屏幕中央，
+//! 于是「中心」不再被锁死在地面上，可以抬头看天、也可以把地平线放到画面中间。
+//!
+//! 关于「北」：`up_ref` 是一个跟着目标点**平行移动**的切向量。
+//! 拖过极点时它跟着大圆一起转，所以极点处不会像 `(0,1,0)` 投影那样退化成零向量，
+//! 纬度因此不需要再夹在 ±85°。界面直接设经纬度时它会被重置成地理正北。
 //!
 //! 缩放改变的是**离目标点的高度**，所以镜头会真的朝地面俯冲、地形在画面里放大；
 //! 如果相机始终看向球心，改距离只会让可见球冠从 72° 变到 78°，几乎没有缩放感。
@@ -22,10 +23,13 @@
 use glam::camera::rh::{proj::directx, view};
 use glam::{Mat4, Quat, Vec3};
 
-/// 纬度上限：再往极点贴，局部「正北」会退化成零向量。
-const MAX_LAT: f32 = 85.0 * std::f32::consts::PI / 180.0;
-/// 俯仰上限：再往地平线贴，目标点周围的地形会被压成一条线。
-const MAX_TILT: f32 = 80.0 * std::f32::consts::PI / 180.0;
+/// 俯仰上限：90° = 视线水平，地平线落在画面中央、上半屏是天空。
+///
+/// 再往上是「从地面下方仰视」，绕目标点的轨道模型会钻到地表以下，
+/// 所以这里停在正水平；想看得更高就把视线向上平移（`pan_y`）。
+const MAX_TILT: f32 = std::f32::consts::FRAC_PI_2;
+/// 平移视线的幅度上限（80°）。再偏画面边缘就全是太空了。
+const MAX_PAN: f32 = 80.0 * std::f32::consts::PI / 180.0;
 /// 最近距离 = 1.005 个星球半径（地球约 32 km 高）。
 const MIN_ZOOM: f32 = 1.005;
 /// 最远距离 = 30 个星球半径。
@@ -42,16 +46,21 @@ const MAX_ZOOM_PULL: f32 = 0.14;
 /// 滚轮灵敏度：一格约 22%。
 const WHEEL_SENS: f32 = 0.25;
 
-/// 绕地面目标点运行的球面轨道相机。
+/// 绕地面目标点运行的自由球面轨道相机。
+///
+/// 相机是**自由**的：目标点可以拖过南北极（北向是平行移动量，不是地理正北），
+/// 俯仰可以一直抬到地平线（90°），视线还能相对目标点平移（`pan_*`），
+/// 把目标点挪出屏幕中央、抬头看天；方位（滚转）不受限，可以歪头甚至倒过来看。
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
     /// 目标点的经度（弧度）。0 在 +X，+90° 在 +Z。
     pub lon: f32,
-    /// 目标点的纬度（弧度）。实际夹在 ±85°。
+    /// 目标点的纬度（弧度），范围 `[-π/2, π/2]`。越过极点时会折到另一侧
+    /// （经度同时转 180°），所以可以一路拖过北极再拖回来，不会卡住。
     pub lat: f32,
-    /// 方位角：视野绕视线的旋转（0 = 正北朝上）。
+    /// 方位角：视野绕视线的旋转（0 = 正北朝上）。不限制，可以自由滚转。
     pub bearing: f32,
-    /// 俯仰：0 = 正上方俯视，越大越接近地平线。
+    /// 俯仰：0 = 正上方俯视，90° = 平视地平线。上限 90°。
     pub tilt: f32,
     /// 到目标点的距离（米）。俯仰为 0 时等于「星球半径 + 高度」。
     pub distance: f32,
@@ -61,23 +70,46 @@ pub struct OrbitCamera {
     pub planet_radius: f32,
     /// 视口高度（物理像素）。拖动灵敏度按它换算成「地面跟着手走」的速度。
     pub viewport_h: f32,
+    /// 目标点处的「北」参考方向（单位切向量）。
+    ///
+    /// 拖动时它跟着目标点一起平行移动，所以极点处也不会退化；
+    /// 界面直接设经纬度时由 `level_north()` 重置成地理正北。
+    pub up_ref: Vec3,
+    /// 视线相对目标点的水平偏移（弧度，绕屏幕上方旋转，正值 = 向左看）。
+    pub pan_x: f32,
+    /// 视线相对目标点的垂直偏移（弧度，正值 = 向上看）。
+    pub pan_y: f32,
 }
 
 impl Default for OrbitCamera {
     fn default() -> Self {
+        let lon = std::f32::consts::FRAC_PI_2 - 0.6;
+        let lat = 0.35;
         Self {
             // 与旧版 yaw = 0.6 / pitch = 0.35 的默认视角等价
-            lon: std::f32::consts::FRAC_PI_2 - 0.6,
-            lat: 0.35,
+            lon,
+            lat,
             bearing: 0.0,
             tilt: 0.0,
             distance: 3.2,
             fov_y: 45.0_f32.to_radians(),
             planet_radius: 1.0,
             viewport_h: DEFAULT_VIEWPORT_H,
+            up_ref: geographic_north(lon, lat),
+            pan_x: 0.0,
+            pan_y: 0.0,
         }
     }
 }
+
+/// 给定经纬度的地理正北切向量。极点处退化为零向量，调用方要自行兜底。
+fn geographic_north(lon: f32, lat: f32) -> Vec3 {
+    let (sp, cp) = lat.sin_cos();
+    let (sl, cl) = lon.sin_cos();
+    // d(dir)/dlat
+    Vec3::new(-sp * cl, cp, -sp * sl)
+}
+
 
 impl OrbitCamera {
     /// 以星球半径为单位重新计算世界距离。
@@ -102,40 +134,103 @@ impl OrbitCamera {
         Vec3::new(cp * cl, sp, cp * sl)
     }
 
+    /// 相机到目标点的「悬空距离」（米）。贴地时有一个很小的下限，避免除零。
+    fn standoff(&self) -> f32 {
+        (self.distance - self.planet_radius).max(self.planet_radius * 1e-4)
+    }
+
+    /// 目标点处的「北」参考方向：`up_ref` 在切平面里的投影。
+    ///
+    /// 拖动时 `up_ref` 跟着目标点平行移动，所以到达极点时它仍然是一个
+    /// 方向明确的切向量；只有两者几乎平行（数值退化）时才回退到任意切向量。
+    fn tangent_up(&self) -> Vec3 {
+        let n = self.target();
+        let t = self.up_ref - n * n.dot(self.up_ref);
+        if t.length_squared() > 1e-8 {
+            t.normalize()
+        } else {
+            fallback_tangent(n)
+        }
+    }
+
     /// 视点处的「正北」切向单位向量（正北朝上的那个方向）。
     pub fn north(&self) -> Vec3 {
-        let n = self.target();
-        (Vec3::Y - n * n.y).normalize_or_zero()
+        self.tangent_up()
+    }
+
+    /// 目标点处的「东」单位切向量（与 `north` 正交）。
+    pub fn east(&self) -> Vec3 {
+        self.target().cross(self.tangent_up()).normalize_or_zero()
     }
 
     /// 叠加方位角之后的「屏幕上方」参考方向。
     pub fn view_north(&self) -> Vec3 {
         let n = self.target();
         if self.bearing == 0.0 {
-            return self.north();
+            return self.tangent_up();
         }
-        (Quat::from_axis_angle(n, self.bearing) * self.north()).normalize_or_zero()
+        (Quat::from_axis_angle(n, self.bearing) * self.tangent_up()).normalize_or_zero()
     }
 
     /// 相机世界坐标。
     ///
-    /// 相机绕**地面目标点**（`target * 半径`）旋转：目标点在屏幕上永远不动，
-    /// 俯仰只是把相机沿一条以目标点为圆心、半径 `distance - 半径` 的圆弧
-    /// 升起来。这与谷歌地球一致：倾斜后你看到的是目标点周围的斜面，
-    /// 而不是把视线抬到地平线以上的太空里。
+    /// 相机绕**地面目标点**（`target * 半径`）旋转：俯仰把它沿一条以目标点为圆心、
+    /// 半径 `distance - 半径` 的圆弧抬起来。方向是**朝屏幕下方**退（与画面里的
+    /// 「上」相反），这样抬头时地平线出现在画面上方、北方仍然朝上——和谷歌地球
+    /// 一致。若朝 `view_north` 方向抬，`up` 会在大俯仰时与视线几乎反向，
+    /// 视图基退化（M5.5 修复）。
     pub fn eye(&self) -> Vec3 {
         let n = self.target();
         let (st, ct) = self.tilt.sin_cos();
         let r = self.planet_radius;
-        let standoff = (self.distance - r).max(r * 1e-4);
-        n * r + (n * ct + self.view_north() * st) * standoff
+        n * r + (n * ct - self.view_north() * st) * self.standoff()
     }
 
-    /// 视线方向（单位向量）。俯仰 0 = 垂直向下看目标点。
-    pub fn forward(&self) -> Vec3 {
+    /// 未叠加平移时的视线方向。俯仰 0 = 垂直向下看目标点。
+    fn axis_forward(&self) -> Vec3 {
         let n = self.target();
         let (st, ct) = self.tilt.sin_cos();
-        -(n * ct + self.view_north() * st)
+        -(n * ct - self.view_north() * st)
+    }
+
+    /// 未叠加平移时的屏幕上方（与 `axis_forward` 正交）。
+    fn axis_up(&self) -> Vec3 {
+        let n = self.target();
+        let (st, ct) = self.tilt.sin_cos();
+        n * st + self.view_north() * ct
+    }
+
+    /// 叠加了平移的 `(forward, up)`。
+    ///
+    /// 平移是**旋转视线**而不是移动相机：`pan_x` 绕屏幕上方向左右看，
+    /// `pan_y` 绕屏幕右方向上下看。两者都为正时视线向左/向上偏，
+    /// 于是拖动方向与「抓住画面拖动」一致（向右拖，画面向右走）。
+    fn view_axes(&self) -> (Vec3, Vec3) {
+        let mut f = self.axis_forward().normalize_or_zero();
+        let mut u = self.axis_up();
+        // 先让 up 与 forward 严格正交，后面的旋转才是刚体旋转。
+        u = (u - f * f.dot(u)).normalize_or_zero();
+        if u == Vec3::ZERO {
+            u = self.tangent_up();
+        }
+
+        if self.pan_x != 0.0 {
+            let q = Quat::from_axis_angle(u, self.pan_x);
+            f = q * f;
+            u = q * u;
+        }
+        if self.pan_y != 0.0 {
+            let right = f.cross(u).normalize_or_zero();
+            let q = Quat::from_axis_angle(right, self.pan_y);
+            f = q * f;
+            u = q * u;
+        }
+        (f.normalize_or_zero(), u.normalize_or_zero())
+    }
+
+    /// 视线方向（单位向量）。没有平移时指向目标点。
+    pub fn forward(&self) -> Vec3 {
+        self.view_axes().0
     }
 
     /// 相机的上方向（屏幕上方在世界里的方向）。
@@ -143,14 +238,17 @@ impl OrbitCamera {
     /// 俯仰 0 时是正北；越贴近地平线，「上」越接近当地天顶，
     /// 地平线因此始终是水平的（不会跟着俯仰滚转）。
     pub fn up(&self) -> Vec3 {
-        let n = self.target();
-        let (st, ct) = self.tilt.sin_cos();
-        (n * st + self.view_north() * ct).normalize_or_zero()
+        self.view_axes().1
     }
 
     pub fn view(&self) -> Mat4 {
         let eye = self.eye();
-        view::look_at_mat4(eye, eye + self.forward(), self.up())
+        // 必须用 `look_to_mat4(eye, 方向, up)`，不能写 `look_at_mat4(eye, eye + 方向, up)`：
+        // 星球尺度下 eye ≈ 6.4e6 m，而方向是 1 m 量级的向量，`eye + 方向` 在
+        // f32 里会被舍入回 eye 本身（某些朝向下某个分量正好抵消），
+        // `center - eye` 变成零向量 → 整个视图矩阵 NaN → 画面整帧空白。
+        // 这正是「有些纬度整个星球不见」的根因（M5.5 修复）。
+        view::look_to_mat4(eye, self.forward(), self.up())
     }
 
     /// 相机离星球表面的高度（米）。
@@ -167,7 +265,7 @@ impl OrbitCamera {
     /// 深度精度就不会在两种视角下互相拖累。
     pub fn proj(&self, aspect: f32) -> Mat4 {
         let r = self.planet_radius.max(1.0);
-        let near = ((self.distance - r) * 0.05).max(r * 1e-4);
+        let near = (self.altitude() * 0.05).max(r * 1e-4);
         let far = self.distance + r * 2.0;
         directx::perspective(self.fov_y, aspect.max(0.1), near, far)
     }
@@ -187,10 +285,35 @@ impl OrbitCamera {
         self.distance = f * self.planet_radius.max(1e-6);
     }
 
-    /// 直接设置视点经纬度（度）。纬度会被夹住，经度会绕回 `(-180, 180]`。
+    /// 直接设置视点经纬度（度）。
+    ///
+    /// 纬度超出 ±90° 时会折到另一侧（经度同时加 180°），所以拖过极点后
+    /// 面板上的数字仍然有意义；经度会绕回 `(-180, 180]`。
+    /// 「北」参考同时重置成地理正北（这是面板上「回正」以外的唯一入口）。
     pub fn set_lonlat_deg(&mut self, lon_deg: f32, lat_deg: f32) {
-        self.lon = wrap_pi(lon_deg.to_radians());
-        self.lat = lat_deg.to_radians().clamp(-MAX_LAT, MAX_LAT);
+        let mut lon = lon_deg.to_radians();
+        let mut lat = lat_deg.to_radians();
+        if lat > std::f32::consts::FRAC_PI_2 {
+            lat = std::f32::consts::PI - lat;
+            lon += std::f32::consts::PI;
+        } else if lat < -std::f32::consts::FRAC_PI_2 {
+            lat = -std::f32::consts::PI - lat;
+            lon += std::f32::consts::PI;
+        }
+        self.lon = wrap_pi(lon);
+        self.lat = lat.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+        self.level_north();
+    }
+
+    /// 把「北」参考重置成当前目标点的地理正北。
+    ///
+    /// 极点处地理正北退化成零向量，这时保留原来的 `up_ref`（它已经是切向量）。
+    fn level_north(&mut self) {
+        let n = self.target();
+        let g = Vec3::Y - n * n.y;
+        if g.length_squared() > 1e-8 {
+            self.up_ref = g.normalize();
+        }
     }
 
     pub fn set_tilt_deg(&mut self, tilt_deg: f32) {
@@ -212,16 +335,9 @@ impl OrbitCamera {
     /// 上限只是防止拉到 30 R 时一划转半圈。
     pub fn drag_sens(&self) -> f32 {
         let r = self.planet_radius.max(1e-6);
-        let standoff = (self.distance - r).max(r * 1e-4);
         let h = self.viewport_h.max(1.0);
-        let world_per_px = 2.0 * standoff * (self.fov_y * 0.5).tan() / h;
+        let world_per_px = 2.0 * self.standoff() * (self.fov_y * 0.5).tan() / h;
         (world_per_px / r).clamp(1e-6, MAX_DRAG_SENS)
-    }
-
-    /// 目标点处的「东」单位切向量。
-    pub fn east(&self) -> Vec3 {
-        let (sl, cl) = self.lon.sin_cos();
-        Vec3::new(-sl, 0.0, cl)
     }
 
     /// 拖动旋转：`dx, dy` 是像素位移。
@@ -236,6 +352,9 @@ impl OrbitCamera {
     /// 不是简单地给经度除以 `cos(lat)`：后者在 ±85° 放大 11 倍，
     /// 极区横着拖一下经度就飞出去几百度（M5.5 踩坑）。大圆位移没有奇点，
     /// 高纬度处仍然是「同样的像素走同样的地面距离」。
+    ///
+    /// 越过极点时不做任何夹紧：`lat_lon_of` 会把方向折回 `[-90°, 90°]`
+    /// （经度同时转 180°），所以可以一路拖过北极再拖回来。
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         let sens = self.drag_sens();
         let (sb, cb) = self.bearing.sin_cos();
@@ -245,15 +364,34 @@ impl OrbitCamera {
             return;
         }
         let n = self.target();
-        let north_dir = self.north();
+        let north_dir = self.tangent_up();
         let moved = n + self.east() * east + north_dir * north;
         let moved = moved.normalize_or_zero();
         if moved == Vec3::ZERO {
             return;
         }
+        self.move_focus_to(moved);
+    }
+
+    /// 把目标点沿大圆移到 `moved`，并把「北」参考一起平行移动。
+    ///
+    /// 平行移动是关键：如果每次都从 `(0,1,0)` 重新算北，到达极点时它退化成
+    /// 零向量，画面会瞬间翻转或卡死；跟着转过去的 `up_ref` 在极点依然有效。
+    fn move_focus_to(&mut self, moved: Vec3) {
+        let n = self.target();
+        // from_rotation_arc 在 n 与 moved 相反时选任意轴（等于转过半个星球）。
+        let q = Quat::from_rotation_arc(n, moved);
+        let up = q * self.up_ref;
         let (lon, lat) = lat_lon_of(moved);
         self.lon = wrap_pi(lon);
-        self.lat = lat.clamp(-MAX_LAT, MAX_LAT);
+        self.lat = lat;
+        // 去掉法向上的分量，防浮点漂移；几乎退化时换任意切向量。
+        let tangent = up - moved * moved.dot(up);
+        self.up_ref = if tangent.length_squared() > 1e-8 {
+            tangent.normalize()
+        } else {
+            fallback_tangent(moved)
+        };
     }
 
     /// 拖动俯仰：向下拖贴近地平线，向上拖回到正上方。
@@ -262,9 +400,20 @@ impl OrbitCamera {
         self.tilt = (self.tilt + dy * 0.005).clamp(0.0, MAX_TILT);
     }
 
-    /// 拖动旋转方位（罗盘）。
+    /// 拖动旋转方位（罗盘）。不限制角度：可以一路滚过头顶倒过来看。
     pub fn bearing_by(&mut self, dx: f32) {
         self.bearing = wrap_pi(self.bearing + dx * 0.005);
+    }
+
+    /// 平移视线：让目标点离开屏幕中央。
+    ///
+    /// 和拖动地表一样是「抓住画面」：向右拖，画面里的东西向右走，
+    /// 也就是视线向左偏。`pan_x` 绕屏幕上方向、`pan_y` 绕屏幕右方向，
+    /// 两者都夹在 ±80°，避免把地平线甩出画面之后还继续累积。
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        let sens = self.drag_sens();
+        self.pan_x = (self.pan_x + dx * sens).clamp(-MAX_PAN, MAX_PAN);
+        self.pan_y = (self.pan_y + dy * sens).clamp(-MAX_PAN, MAX_PAN);
     }
 
     /// 滚轮缩放。`delta` 为正表示放大（拉近）。
@@ -316,15 +465,16 @@ impl OrbitCamera {
         if moved == Vec3::ZERO {
             return;
         }
-        let (lon, lat) = lat_lon_of(moved);
-        self.lon = wrap_pi(lon);
-        self.lat = lat.clamp(-MAX_LAT, MAX_LAT);
+        self.move_focus_to(moved);
     }
 
-    /// 回正：俯仰归零、罗盘归正北，经纬度保持不变。
+    /// 回正：俯仰归零、罗盘归正北、视线回到屏幕中央，经纬度保持不变。
     pub fn reset_north(&mut self) {
         self.tilt = 0.0;
         self.bearing = 0.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.level_north();
     }
 
     /// 由归一化设备坐标（x 向右、y 向上，范围 `[-1, 1]`）生成世界空间射线。
@@ -362,6 +512,21 @@ fn lat_lon_of(dir: Vec3) -> (f32, f32) {
     (d.z.atan2(d.x), d.y.clamp(-1.0, 1.0).asin())
 }
 
+/// 给定球面方向的任意单位切向量。
+///
+/// 只在上方向退化时兜底（例如 `up_ref` 恰好与目标点平行，或面板把纬度
+/// 直接设到极点后旧的 up_ref 失效）。优先把世界 +Y 投影到切平面，
+/// 太短则退而用世界 +X。
+fn fallback_tangent(n: Vec3) -> Vec3 {
+    let a = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let t = a - n * n.dot(a);
+    if t.length_squared() > 1e-8 {
+        t.normalize()
+    } else {
+        Vec3::Z
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,6 +535,8 @@ mod tests {
         OrbitCamera {
             lat,
             lon,
+            // 和 `set_lonlat_deg` 一样：北参考 = 该点的地理正北。
+            up_ref: geographic_north(lon, lat),
             ..Default::default()
         }
     }
@@ -430,21 +597,84 @@ mod tests {
         }
     }
 
+    /// 纬度不再夹紧：一直向上拖会**穿过北极**，落到另一侧继续走。
     #[test]
-    fn latitude_and_tilt_are_clamped() {
+    fn dragging_passes_over_the_poles() {
         let mut c = camera(0.0, 0.0);
-        for _ in 0..1000 {
-            c.orbit(0.0, 100.0);
+        c.planet_radius = 6371.0;
+        c.distance = 6371.0 * 3.2;
+        c.viewport_h = 900.0;
+
+        // 一路向北：纬度到 90° 后折回、经度翻 180°，不会卡住。
+        let mut crossed = false;
+        let mut prev_lon = c.lon;
+        for _ in 0..400 {
+            c.orbit(0.0, 30.0);
+            assert!(
+                c.lat >= -std::f32::consts::FRAC_PI_2 - 1e-4
+                    && c.lat <= std::f32::consts::FRAC_PI_2 + 1e-4,
+                "纬度没有折回 ±90°：{}",
+                c.lat.to_degrees()
+            );
+            if (c.lon - prev_lon).abs() > std::f32::consts::FRAC_PI_2 {
+                crossed = true;
+            }
+            prev_lon = c.lon;
+            assert!(c.eye().is_finite(), "越过极点后相机坐标坏了");
+            assert!(
+                c.view_proj(16.0 / 9.0).to_cols_array().iter().all(|v| v.is_finite()),
+                "越过极点后投影矩阵坏了"
+            );
         }
-        assert!(c.lat <= MAX_LAT + 1e-6);
+        assert!(crossed, "连续向北拖动没有越过极点（经度没有翻转）");
+    }
+
+    /// 俯仰仍然停在 0…90°，不会钻到地平线以下。
+    #[test]
+    fn tilt_stops_at_the_horizon() {
+        let mut c = camera(0.0, 0.0);
         for _ in 0..1000 {
             c.tilt_by(100.0);
         }
         assert!(c.tilt <= MAX_TILT + 1e-6);
+        assert!(c.eye().length() > c.planet_radius, "俯仰拉满后相机钻进了星球");
         for _ in 0..1000 {
             c.tilt_by(-100.0);
         }
         assert!(c.tilt >= 0.0);
+    }
+
+    /// 平移让目标点离开屏幕中央，并且可以抬头把目标点甩到画面外。
+    #[test]
+    fn pan_moves_the_target_off_center() {
+        let mut c = camera(0.2, 0.5);
+        c.planet_radius = 6371.0;
+        c.distance = 6371.0 * 3.2;
+        c.viewport_h = 900.0;
+
+        let target = c.target() * c.planet_radius;
+        let center = project(&c, target);
+        assert!(center.length() < 1e-3, "初始状态下目标点应在屏幕中央");
+
+        c.pan_by(200.0, 0.0);
+        let moved = project(&c, target);
+        assert!(
+            (moved.x - center.x).abs() > 0.1,
+            "横向平移后目标点没有离开中央：{center:?} -> {moved:?}"
+        );
+        assert!(
+            (moved.y - center.y).abs() < 0.02,
+            "横向平移不该带出纵向位移：{moved:?}"
+        );
+
+        c.pan_by(-200.0, 0.0);
+        assert!((c.pan_x).abs() < 1e-6, "平移没有回到原位：{}", c.pan_x);
+
+        // 抬头：目标点往下走，天空进入画面中央。
+        c.pan_by(0.0, 400.0);
+        let up = project(&c, target);
+        assert!(up.y < center.y - 0.2, "抬头后目标点没有下移：{up:?}");
+        assert!(c.pan_y <= MAX_PAN + 1e-6);
     }
 
     #[test]
@@ -593,17 +823,21 @@ mod tests {
         }
     }
 
-    /// 回正只动俯仰与方位，不改变所在位置。
+    /// 回正只动俯仰、方位与平移，不改变所在位置。
     #[test]
     fn reset_north_keeps_the_location() {
         let mut c = camera(0.5, -1.0);
         c.tilt = 0.7;
         c.bearing = -0.4;
+        c.pan_x = 0.3;
+        c.pan_y = -0.2;
         let n = c.target();
         c.reset_north();
         assert!((c.target() - n).length() < 1e-6);
         assert_eq!(c.tilt, 0.0);
         assert_eq!(c.bearing, 0.0);
+        assert_eq!(c.pan_x, 0.0);
+        assert_eq!(c.pan_y, 0.0);
     }
 
     #[test]
@@ -723,9 +957,22 @@ mod tests {
         c.set_lonlat_deg(-120.0, 40.0);
         assert!((c.lon - (-120f32).to_radians()).abs() < 1e-4);
         assert!((c.lat - 40f32.to_radians()).abs() < 1e-4);
+
+        // 经度绕回、纬度折到另一侧：190°,95° 与 10°,85° 是同一个点。
         c.set_lonlat_deg(190.0, 95.0);
         assert!(c.lon >= -std::f32::consts::PI && c.lon <= std::f32::consts::PI);
-        assert!(c.lat <= MAX_LAT + 1e-6);
+        assert!(c.lat <= std::f32::consts::FRAC_PI_2 + 1e-6);
+        assert!((c.lat - 85f32.to_radians()).abs() < 1e-4);
+        assert!((c.lon - 10f32.to_radians()).abs() < 1e-4);
+
+        let mut c = camera(0.0, 0.0);
+        c.set_lonlat_deg(190.0, 95.0);
+        let mut folded = camera(0.0, 0.0);
+        folded.set_lonlat_deg(10.0, 85.0);
+        assert!(
+            (c.target() - folded.target()).length() < 1e-5,
+            "折过极点后的目标点与另一侧不一致"
+        );
     }
 
     #[test]
@@ -737,6 +984,45 @@ mod tests {
         };
         let m = c.view_proj(16.0 / 9.0);
         assert!(m.to_cols_array().iter().all(|v| v.is_finite()));
+    }
+
+    /// 任何纬度、星球尺度的真实单位下，视图矩阵都必须有限、目标点都在画面中央。
+    ///
+    /// 曾经的写法是 `look_at(eye, eye + forward, up)`：f32 在 `eye ≈ 6.4e6 m`
+    /// 处步长是 1 m，某些朝向下 `eye + forward` 被舍入回 `eye` 本身，
+    /// `center - eye` 变成零向量 → 整帧空白（纬度 60° 时整个星球消失）。
+    #[test]
+    fn view_matrix_is_finite_across_latitudes() {
+        for deg in [0.0f32, 30.0, 55.0, 60.0, 84.0, 89.9, -60.0, -89.9] {
+            for tilt_deg in [0.0f32, 45.0, 90.0] {
+                let mut c = camera(deg.to_radians(), 0.0);
+                c.planet_radius = 6_371_000.0;
+                c.distance = c.planet_radius * 3.2;
+                c.viewport_h = 900.0;
+                c.set_tilt_deg(tilt_deg);
+                let m = c.view_proj(16.0 / 9.0);
+                assert!(
+                    m.to_cols_array().iter().all(|v| v.is_finite()),
+                    "纬度 {deg}°、俯仰 {tilt_deg}° 时视图矩阵出现 NaN：view={:?} proj={:?}",
+                    c.view().to_cols_array(),
+                    c.proj(16.0 / 9.0).to_cols_array()
+                );
+                // 视线基必须正交：俯仰在 45° 附近曾出现 up ≈ −forward，
+                // cross 退化成零向量，整个视图矩阵变 NaN。
+                assert!(
+                    c.up().dot(c.forward()).abs() < 1e-4,
+                    "纬度 {deg}°、俯仰 {tilt_deg}° 时 up 与 forward 不正交：{}",
+                    c.up().dot(c.forward())
+                );
+                assert!((c.up().length() - 1.0).abs() < 1e-4);
+                assert!((c.forward().length() - 1.0).abs() < 1e-4);
+                let center = project(&c, c.target() * c.planet_radius);
+                assert!(
+                    center.length() < 1e-3,
+                    "纬度 {deg}°、俯仰 {tilt_deg}° 时目标点不在屏幕中央：{center:?}"
+                );
+            }
+        }
     }
 
     /// 相机贴着地表时，近裁面必须仍然在星球外面，否则地表会被切掉。

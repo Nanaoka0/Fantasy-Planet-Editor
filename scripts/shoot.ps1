@@ -33,9 +33,10 @@ if (-not $target) {
     exit 1
 }
 
+[Cap32]::SendToBottom($target.MainWindowHandle)
 [Cap32]::Shoot($target.MainWindowHandle, $WinW, $WinH, (Join-Path $root $Out), $MouseX, $MouseY)
 Start-Sleep -Milliseconds 200
 Stop-Process -Id $target.Id -Force
 Get-Content "$root\run.out" -Encoding utf8 -ErrorAction SilentlyContinue |
-    Where-Object { $_ -like "[[]drag[]]*" -or $_ -like "[[]gpu[]]*" }
+    Where-Object { $_ -like "[[]drag[]]*" -or $_ -like "[[]pan[]]*" -or $_ -like "[[]gpu[]]*" }
 Get-Content "$root\run.err" -Encoding utf8 -ErrorAction SilentlyContinue | Select-Object -First 12

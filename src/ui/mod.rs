@@ -248,11 +248,11 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
             .changed();
         ui.label(lang.t("view.latitude"));
         view_changed |= ui
-            .add(egui::Slider::new(&mut editor.view_lat_deg, -85.0..=85.0).suffix("°"))
+            .add(egui::Slider::new(&mut editor.view_lat_deg, -90.0..=90.0).suffix("°"))
             .changed();
         ui.label(lang.t("view.tilt"));
         view_changed |= ui
-            .add(egui::Slider::new(&mut editor.view_tilt_deg, 0.0..=80.0).suffix("°"))
+            .add(egui::Slider::new(&mut editor.view_tilt_deg, 0.0..=90.0).suffix("°"))
             .changed();
         ui.label(lang.t("view.zoom"));
         view_changed |= ui
