@@ -36,8 +36,10 @@
   "view.longitude": "经度",
   "view.latitude": "纬度",
   "view.tilt": "俯仰",
-  "view.zoom": "距离",
-  "view.hint": "右键拖动旋转（可过极点）· Shift+右键俯仰 · Ctrl+右键滚转 · 中键拖动平移 · 滚轮缩放",
+  "view.roll": "滚转",
+  "view.height": "高度",
+  "view.height_hint": "相机离地高度，可直接输入数字（公里）",
+  "view.hint": "右键 / 中键拖动旋转（可过极点）· Shift+拖动俯仰 · Ctrl+拖动滚转 · 滚轮缩放",
 
   "action.generate": "生成星球",
   "action.export": "导出贴图",
@@ -75,5 +77,5 @@
 
   "hint.shift_invert": "按住 Shift 反向",
   "hint.scroll_zoom": "滚轮缩放",
-  "hint.right_drag": "右键拖动旋转（可过极点）· Shift 俯仰 · Ctrl 滚转 · 中键平移"
+  "hint.right_drag": "右键 / 中键拖动旋转（可过极点）· Shift 俯仰 · Ctrl 滚转"
 }

@@ -254,13 +254,25 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         view_changed |= ui
             .add(egui::Slider::new(&mut editor.view_tilt_deg, 0.0..=90.0).suffix("°"))
             .changed();
-        ui.label(lang.t("view.zoom"));
+        ui.label(lang.t("view.roll"));
         view_changed |= ui
-            .add(
-                egui::Slider::new(&mut editor.view_zoom, 1.005..=30.0)
-                    .logarithmic(true)
-                    .suffix(" R"),
+            .add(egui::Slider::new(&mut editor.view_bearing_deg, -180.0..=180.0).suffix("°"))
+            .changed();
+        ui.label(lang.t("view.height"));
+        // 直接填高度（公里）；拖动时步长随高度变化：贴地精细、远景粗糙。
+        let max_km = editor.planet_radius_m * 29.0 / 1000.0;
+        let km = editor.view_height_km;
+        let speed = (km * 0.01).clamp(0.05, 500.0);
+        view_changed |= ui
+            .add_sized(
+                [ui.available_width(), 20.0],
+                egui::DragValue::new(&mut editor.view_height_km)
+                    .speed(speed)
+                    .range(0.0..=max_km)
+                    .max_decimals(1)
+                    .suffix(" km"),
             )
+            .on_hover_text(lang.t("view.height_hint"))
             .changed();
         if view_changed {
             editor.view_dirty = true;

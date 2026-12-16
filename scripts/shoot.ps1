@@ -38,5 +38,5 @@ if (-not $target) {
 Start-Sleep -Milliseconds 200
 Stop-Process -Id $target.Id -Force
 Get-Content "$root\run.out" -Encoding utf8 -ErrorAction SilentlyContinue |
-    Where-Object { $_ -like "[[]drag[]]*" -or $_ -like "[[]pan[]]*" -or $_ -like "[[]gpu[]]*" }
+    Where-Object { $_ -like "[[]drag[]]*" -or $_ -like "[[]input[]]*" -or $_ -like "[[]gpu[]]*" }
 Get-Content "$root\run.err" -Encoding utf8 -ErrorAction SilentlyContinue | Select-Object -First 12

@@ -47,15 +47,17 @@ pub struct Editor {
     pub frame_ms: f32,
     /// 光标命中处的地表海拔（米）；`None` 表示鼠标不在星球上。
     pub hover_elev_m: Option<f32>,
-    // --- 视角（与 `render::OrbitCamera` 双向同步，单位：度 / 星球半径）---
+    // --- 视角（与 `render::OrbitCamera` 双向同步，单位：度 / 公里）---
     /// 视点经度。
     pub view_lon_deg: f32,
     /// 视点纬度。
     pub view_lat_deg: f32,
     /// 俯仰：0 = 正上方俯视。
     pub view_tilt_deg: f32,
-    /// 相机距离（几个星球半径）。
-    pub view_zoom: f32,
+    /// 滚转：绕视线轴的方位，0 = 正北朝上。
+    pub view_bearing_deg: f32,
+    /// 相机离地高度（公里），可直接填。
+    pub view_height_km: f32,
     /// 界面上的视角滑块被改过，需要写回相机（每帧开头 / 结尾各消费一次）。
     pub view_dirty: bool,
     /// 请求重新生成地形（每帧开头消费）。
@@ -101,7 +103,9 @@ impl Default for Editor {
             view_lon_deg: 55.6,
             view_lat_deg: 20.05,
             view_tilt_deg: 0.0,
-            view_zoom: 3.2,
+            view_bearing_deg: 0.0,
+            // 相机默认在 3.2 R，离地 2.2 R。
+            view_height_km: DEFAULT_PLANET_RADIUS_M * 2.2 / 1000.0,
             view_dirty: false,
             regenerate: false,
             reset_view: false,
@@ -145,11 +149,14 @@ mod tests {
     fn default_view_matches_the_camera_default() {
         // 面板上显示的初值必须就是相机初值，否则第一帧滑块会「跳」到另一个视角。
         let e = Editor::default();
-        let c = crate::render::camera::OrbitCamera::default();
+        let mut c = crate::render::camera::OrbitCamera::default();
+        c.planet_radius = DEFAULT_PLANET_RADIUS_M;
+        c.distance = DEFAULT_PLANET_RADIUS_M * 3.2;
         assert!((e.view_lon_deg - c.lon.to_degrees()).abs() < 0.1);
         assert!((e.view_lat_deg - c.lat.to_degrees()).abs() < 0.1);
         assert!((e.view_tilt_deg - c.tilt.to_degrees()).abs() < 0.1);
-        assert!((e.view_zoom - c.distance / c.planet_radius).abs() < 1e-3);
+        assert!((e.view_bearing_deg - c.bearing.to_degrees()).abs() < 0.1);
+        assert!((e.view_height_km - c.altitude() / 1000.0).abs() < 0.1);
     }
 
     #[test]

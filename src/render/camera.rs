@@ -1,4 +1,4 @@
-//! 自由轨道相机：像谷歌地球那样绕星球旋转、俯仰、滚转、平移、缩放。
+//! 自由轨道相机：像谷歌地球那样绕星球旋转、俯仰、滚转、升降、缩放。
 //!
 //! # 模型
 //!
@@ -6,10 +6,11 @@
 //!
 //!  - `lon` / `lat`：目标点的经纬度（不再夹紧，可以拖过南北极）；
 //!  - `tilt`：从目标点正上方（0）向地平线倾斜的角度（90° = 平视地平线）；
-//!  - `bearing`：整个视野绕视线的旋转，0 = 正北朝上（不限制，可以歪头）。
+//!  - `bearing`：整个视野绕**视线轴**的旋转，0 = 正北朝上（不限制，可以歪头）。
 //!
-//! 朝向还有两个**视线偏移** `pan_x` / `pan_y`：让目标点离开屏幕中央，
-//! 于是「中心」不再被锁死在地面上，可以抬头看天、也可以把地平线放到画面中间。
+//! 视线**永远指向目标点**：目标点恒在屏幕中央，画面不会「离开」它。
+//! 想抬头看天就把俯仰抬到 90°，想升降就改「高度」（`set_altitude_m`，
+//! 单位米，任何俯仰下都真的是相机离地高度）。
 //!
 //! 关于「北」：`up_ref` 是一个跟着目标点**平行移动**的切向量。
 //! 拖过极点时它跟着大圆一起转，所以极点处不会像 `(0,1,0)` 投影那样退化成零向量，
@@ -26,10 +27,8 @@ use glam::{Mat4, Quat, Vec3};
 /// 俯仰上限：90° = 视线水平，地平线落在画面中央、上半屏是天空。
 ///
 /// 再往上是「从地面下方仰视」，绕目标点的轨道模型会钻到地表以下，
-/// 所以这里停在正水平；想看得更高就把视线向上平移（`pan_y`）。
+/// 所以这里停在正水平。
 const MAX_TILT: f32 = std::f32::consts::FRAC_PI_2;
-/// 平移视线的幅度上限（80°）。再偏画面边缘就全是太空了。
-const MAX_PAN: f32 = 80.0 * std::f32::consts::PI / 180.0;
 /// 最近距离 = 1.005 个星球半径（地球约 32 km 高）。
 const MIN_ZOOM: f32 = 1.005;
 /// 最远距离 = 30 个星球半径。
@@ -49,8 +48,8 @@ const WHEEL_SENS: f32 = 0.25;
 /// 绕地面目标点运行的自由球面轨道相机。
 ///
 /// 相机是**自由**的：目标点可以拖过南北极（北向是平行移动量，不是地理正北），
-/// 俯仰可以一直抬到地平线（90°），视线还能相对目标点平移（`pan_*`），
-/// 把目标点挪出屏幕中央、抬头看天；方位（滚转）不受限，可以歪头甚至倒过来看。
+/// 俯仰可以一直抬到地平线（90°），高度可以直接填（米），方位（滚转）不受限，
+/// 可以歪头甚至倒过来看。视线始终指向目标点，画面不会离开它。
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
     /// 目标点的经度（弧度）。0 在 +X，+90° 在 +Z。
@@ -75,10 +74,6 @@ pub struct OrbitCamera {
     /// 拖动时它跟着目标点一起平行移动，所以极点处也不会退化；
     /// 界面直接设经纬度时由 `level_north()` 重置成地理正北。
     pub up_ref: Vec3,
-    /// 视线相对目标点的水平偏移（弧度，绕屏幕上方旋转，正值 = 向左看）。
-    pub pan_x: f32,
-    /// 视线相对目标点的垂直偏移（弧度，正值 = 向上看）。
-    pub pan_y: f32,
 }
 
 impl Default for OrbitCamera {
@@ -96,8 +91,6 @@ impl Default for OrbitCamera {
             planet_radius: 1.0,
             viewport_h: DEFAULT_VIEWPORT_H,
             up_ref: geographic_north(lon, lat),
-            pan_x: 0.0,
-            pan_y: 0.0,
         }
     }
 }
@@ -186,49 +179,36 @@ impl OrbitCamera {
         n * r + (n * ct - self.view_north() * st) * self.standoff()
     }
 
-    /// 未叠加平移时的视线方向。俯仰 0 = 垂直向下看目标点。
+    /// 视线方向：从相机指向目标点。俯仰 0 = 垂直向下看目标点。
     fn axis_forward(&self) -> Vec3 {
         let n = self.target();
         let (st, ct) = self.tilt.sin_cos();
         -(n * ct - self.view_north() * st)
     }
 
-    /// 未叠加平移时的屏幕上方（与 `axis_forward` 正交）。
+    /// 屏幕上方（与 `axis_forward` 正交）。
     fn axis_up(&self) -> Vec3 {
         let n = self.target();
         let (st, ct) = self.tilt.sin_cos();
         n * st + self.view_north() * ct
     }
 
-    /// 叠加了平移的 `(forward, up)`。
+    /// 叠加了正交化之后的 `(forward, up)`。
     ///
-    /// 平移是**旋转视线**而不是移动相机：`pan_x` 绕屏幕上方向左右看，
-    /// `pan_y` 绕屏幕右方向上下看。两者都为正时视线向左/向上偏，
-    /// 于是拖动方向与「抓住画面拖动」一致（向右拖，画面向右走）。
+    /// 两者在解析上已经正交，这里再投影一次只是防浮点漂移：
+    /// 45° 附近 `up` 与 `forward` 一旦反向，`cross` 会退化成零向量，
+    /// 整个视图矩阵变成 NaN（整帧空白，M5.5 踩坑 12）。
     fn view_axes(&self) -> (Vec3, Vec3) {
-        let mut f = self.axis_forward().normalize_or_zero();
-        let mut u = self.axis_up();
-        // 先让 up 与 forward 严格正交，后面的旋转才是刚体旋转。
-        u = (u - f * f.dot(u)).normalize_or_zero();
+        let f = self.axis_forward().normalize_or_zero();
+        let u = (self.axis_up() - f * f.dot(self.axis_up())).normalize_or_zero();
         if u == Vec3::ZERO {
-            u = self.tangent_up();
+            (f, self.tangent_up())
+        } else {
+            (f, u)
         }
-
-        if self.pan_x != 0.0 {
-            let q = Quat::from_axis_angle(u, self.pan_x);
-            f = q * f;
-            u = q * u;
-        }
-        if self.pan_y != 0.0 {
-            let right = f.cross(u).normalize_or_zero();
-            let q = Quat::from_axis_angle(right, self.pan_y);
-            f = q * f;
-            u = q * u;
-        }
-        (f.normalize_or_zero(), u.normalize_or_zero())
     }
 
-    /// 视线方向（单位向量）。没有平移时指向目标点。
+    /// 视线方向（单位向量），始终指向目标点。
     pub fn forward(&self) -> Vec3 {
         self.view_axes().0
     }
@@ -251,10 +231,10 @@ impl OrbitCamera {
         view::look_to_mat4(eye, self.forward(), self.up())
     }
 
-    /// 相机离星球表面的高度（米）。
+    /// 相机离星球表面（球面）的高度（米），界面的「高度」就显示这个值。
     ///
-    /// 俯仰 0 时就是 `distance - 半径`；倾斜后相机被抬离脚点，
-    /// 实际高度会略大一些。
+    /// 俯仰 0 时就是 `distance - 半径`；倾斜后相机沿圆弧被抬起，
+    /// 同样的 `distance` 对应的高度会更小。`set_altitude_m` 是它的反函数。
     pub fn altitude(&self) -> f32 {
         (self.eye().length() - self.planet_radius).max(0.0)
     }
@@ -318,6 +298,32 @@ impl OrbitCamera {
 
     pub fn set_tilt_deg(&mut self, tilt_deg: f32) {
         self.tilt = tilt_deg.to_radians().clamp(0.0, MAX_TILT);
+    }
+
+    /// 直接设置方位角（度，绕视线轴的滚转）。会被绕回 `(-180°, 180°]`。
+    pub fn set_bearing_deg(&mut self, bearing_deg: f32) {
+        self.bearing = wrap_pi(bearing_deg.to_radians());
+    }
+
+    /// 直接设置相机离地高度（米）。
+    ///
+    /// 相机始终看向目标点，高度与 `distance` 由俯仰联系在一起：
+    ///
+    /// ```text
+    /// |eye| = |n·R + (n·cos t − vn·sin t)·s| ,  s = distance − R
+    /// h = |eye| − R  ⇒  s = −R·cos t + √(R²·cos²t + 2Rh + h²)
+    /// ```
+    ///
+    /// 俯仰 0 时 `s = h`（就是原来那个「距离 − 半径」）；
+    /// 平视（90°）时同样的高度需要离目标点远得多（地球 30 km 高约 618 km），
+    /// 所以「高度」在任何俯仰下都真的是相机离地高度，而不是离目标点的距离。
+    pub fn set_altitude_m(&mut self, altitude_m: f32) {
+        let r = self.planet_radius.max(1.0);
+        let h = altitude_m.max(0.0);
+        // f64：R 在 6.4e6 量级，而 h 可能只有几十米，f32 会把 2Rh 的细节吃掉。
+        let (r64, h64, c64) = (r as f64, h as f64, self.tilt.cos() as f64);
+        let s = -r64 * c64 + (r64 * r64 * c64 * c64 + 2.0 * r64 * h64 + h64 * h64).sqrt();
+        self.distance = ((r64 + s) as f32).clamp(r * MIN_ZOOM, r * MAX_ZOOM);
     }
 
     /// 拖动时「每像素走多少弧度」。
@@ -405,17 +411,6 @@ impl OrbitCamera {
         self.bearing = wrap_pi(self.bearing + dx * 0.005);
     }
 
-    /// 平移视线：让目标点离开屏幕中央。
-    ///
-    /// 和拖动地表一样是「抓住画面」：向右拖，画面里的东西向右走，
-    /// 也就是视线向左偏。`pan_x` 绕屏幕上方向、`pan_y` 绕屏幕右方向，
-    /// 两者都夹在 ±80°，避免把地平线甩出画面之后还继续累积。
-    pub fn pan_by(&mut self, dx: f32, dy: f32) {
-        let sens = self.drag_sens();
-        self.pan_x = (self.pan_x + dx * sens).clamp(-MAX_PAN, MAX_PAN);
-        self.pan_y = (self.pan_y + dy * sens).clamp(-MAX_PAN, MAX_PAN);
-    }
-
     /// 滚轮缩放。`delta` 为正表示放大（拉近）。
     pub fn zoom(&mut self, delta: f32) {
         let factor = (-delta * WHEEL_SENS).exp();
@@ -468,12 +463,10 @@ impl OrbitCamera {
         self.move_focus_to(moved);
     }
 
-    /// 回正：俯仰归零、罗盘归正北、视线回到屏幕中央，经纬度保持不变。
+    /// 回正：俯仰归零、罗盘归正北，经纬度、高度保持不变。
     pub fn reset_north(&mut self) {
         self.tilt = 0.0;
         self.bearing = 0.0;
-        self.pan_x = 0.0;
-        self.pan_y = 0.0;
         self.level_north();
     }
 
@@ -644,39 +637,53 @@ mod tests {
         assert!(c.tilt >= 0.0);
     }
 
-    /// 平移让目标点离开屏幕中央，并且可以抬头把目标点甩到画面外。
+    /// 「高度」是真正的离地高度：任何俯仰下设定多少、`altitude()` 就回报多少。
+    ///
+    /// 俯仰 0 时它等于 `distance − 半径`（老的距离语义）；
+    /// 平视时同样的高度要在 600+ km 外，否则视线水平就钻到地下了。
     #[test]
-    fn pan_moves_the_target_off_center() {
+    fn altitude_can_be_set_directly() {
         let mut c = camera(0.2, 0.5);
-        c.planet_radius = 6371.0;
-        c.distance = 6371.0 * 3.2;
-        c.viewport_h = 900.0;
-
-        let target = c.target() * c.planet_radius;
-        let center = project(&c, target);
-        assert!(center.length() < 1e-3, "初始状态下目标点应在屏幕中央");
-
-        c.pan_by(200.0, 0.0);
-        let moved = project(&c, target);
+        c.planet_radius = 6_371_000.0;
+        for tilt_deg in [0.0f32, 30.0, 60.0, 90.0] {
+            c.set_tilt_deg(tilt_deg);
+            for h_m in [40_000.0f32, 100_000.0, 500_000.0, 5_000_000.0] {
+                c.set_altitude_m(h_m);
+                let got = c.altitude();
+                assert!(
+                    (got - h_m).abs() < h_m * 1e-3,
+                    "俯仰 {tilt_deg}°、设定 {h_m} m，实际 {got} m"
+                );
+                assert!(c.eye().length() > c.planet_radius, "相机钻进了星球");
+            }
+        }
+        // 俯仰 0 时它就是「距离 − 半径」，和老的距离滑块完全等价。
+        c.set_tilt_deg(0.0);
+        c.set_altitude_m(50_000.0);
+        assert!((c.distance - c.planet_radius - 50_000.0).abs() < 1.0);
+        // 平视时同样的高度必须离目标点远得多，否则水平视线会钻进地下。
+        c.set_tilt_deg(90.0);
+        c.set_altitude_m(100_000.0);
         assert!(
-            (moved.x - center.x).abs() > 0.1,
-            "横向平移后目标点没有离开中央：{center:?} -> {moved:?}"
+            c.distance - c.planet_radius > 600_000.0,
+            "平视 100 km 高时离目标点只有 {} m",
+            c.distance - c.planet_radius
         );
-        assert!(
-            (moved.y - center.y).abs() < 0.02,
-            "横向平移不该带出纵向位移：{moved:?}"
-        );
-
-        c.pan_by(-200.0, 0.0);
-        assert!((c.pan_x).abs() < 1e-6, "平移没有回到原位：{}", c.pan_x);
-
-        // 抬头：目标点往下走，天空进入画面中央。
-        c.pan_by(0.0, 400.0);
-        let up = project(&c, target);
-        assert!(up.y < center.y - 0.2, "抬头后目标点没有下移：{up:?}");
-        assert!(c.pan_y <= MAX_PAN + 1e-6);
     }
 
+    /// 方位可以直接设：绕视线轴滚转，视线仍然指向目标点。
+    #[test]
+    fn bearing_can_be_set_directly() {
+        let mut c = camera(0.4, 1.2);
+        c.set_bearing_deg(90.0);
+        assert!((c.bearing - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        // 超出 ±180° 会绕回
+        c.set_bearing_deg(270.0);
+        assert!((c.bearing + std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        // 滚转不改变视线指向（目标点仍在中心）
+        let center = project(&c, c.target() * c.planet_radius);
+        assert!(center.length() < 1e-3, "滚转后目标点离开了屏幕中央");
+    }
     #[test]
     fn dragging_right_moves_the_globe_right() {
         // 视点经度增加 → 地表的投影向屏幕右侧移动。
@@ -823,21 +830,20 @@ mod tests {
         }
     }
 
-    /// 回正只动俯仰、方位与平移，不改变所在位置。
+    /// 回正只动俯仰与方位，不改变所在位置和高度。
     #[test]
     fn reset_north_keeps_the_location() {
         let mut c = camera(0.5, -1.0);
         c.tilt = 0.7;
         c.bearing = -0.4;
-        c.pan_x = 0.3;
-        c.pan_y = -0.2;
+        c.distance = c.planet_radius * 4.0;
         let n = c.target();
+        let d = c.distance;
         c.reset_north();
         assert!((c.target() - n).length() < 1e-6);
         assert_eq!(c.tilt, 0.0);
         assert_eq!(c.bearing, 0.0);
-        assert_eq!(c.pan_x, 0.0);
-        assert_eq!(c.pan_y, 0.0);
+        assert_eq!(c.distance, d);
     }
 
     #[test]

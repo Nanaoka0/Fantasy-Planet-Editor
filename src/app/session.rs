@@ -603,12 +603,15 @@ impl Session {
             self.camera
                 .set_lonlat_deg(editor.view_lon_deg, editor.view_lat_deg);
             self.camera.set_tilt_deg(editor.view_tilt_deg);
-            self.camera.set_zoom(editor.view_zoom);
+            self.camera.set_bearing_deg(editor.view_bearing_deg);
+            // 高度要在俯仰之后设：倾斜越大，同样高度对应的距离越远。
+            self.camera.set_altitude_m(editor.view_height_km * 1000.0);
         }
         editor.view_lon_deg = (self.camera.lon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
         editor.view_lat_deg = self.camera.lat.to_degrees();
         editor.view_tilt_deg = self.camera.tilt.to_degrees();
-        editor.view_zoom = self.camera.zoom_factor();
+        editor.view_bearing_deg = self.camera.bearing.to_degrees();
+        editor.view_height_km = self.camera.altitude() / 1000.0;
     }
 
     /// 把导出任务丢到后台线程。
@@ -758,18 +761,20 @@ impl Session {
             self.camera.reset_north();
         }
 
-        // 自动化截图：`FPE_VIEW="经度,纬度,俯仰,距离"` 只在启动后套用一次。
+        // 自动化截图：`FPE_VIEW="经度,纬度,俯仰,距离(R)"` 只在启动后套用一次。
         #[cfg(debug_assertions)]
         {
             use std::sync::atomic::{AtomicBool, Ordering};
             static APPLIED: AtomicBool = AtomicBool::new(false);
             if !APPLIED.swap(true, Ordering::Relaxed) {
                 if let Some((lon, lat, tilt, zoom)) = demo_view() {
-                    editor.view_lon_deg = lon;
-                    editor.view_lat_deg = lat;
-                    editor.view_tilt_deg = tilt;
-                    editor.view_zoom = zoom;
-                    editor.view_dirty = true;
+                    // 直接改相机，随后 `sync_view` 会把数字写回面板。
+                    self.camera.set_lonlat_deg(lon, lat);
+                    self.camera.set_tilt_deg(tilt);
+                    self.camera.set_zoom(zoom);
+                }
+                if let Some(roll) = demo_roll() {
+                    self.camera.set_bearing_deg(roll);
                 }
                 if let Some(tool) = demo_tool() {
                     editor.tool = tool;
@@ -809,23 +814,6 @@ impl Session {
                         self.camera.drag_sens().to_degrees(),
                         self.camera.lon.to_degrees(),
                         self.camera.lat.to_degrees(),
-                    );
-                }
-            }
-        }
-
-        // 自动化验证：`FPE_PAN="dx,dy"` 启动后套用一次模拟平移（中键拖动同一个入口）。
-        #[cfg(debug_assertions)]
-        {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static APPLIED: AtomicBool = AtomicBool::new(false);
-            if !APPLIED.swap(true, Ordering::Relaxed) {
-                if let Some((dx, dy)) = demo_pan() {
-                    self.camera.pan_by(dx, dy);
-                    println!(
-                        "[pan] dx={dx} dy={dy} -> pan=({:.1}°, {:.1}°)",
-                        self.camera.pan_x.to_degrees(),
-                        self.camera.pan_y.to_degrees(),
                     );
                 }
             }
@@ -1115,21 +1103,6 @@ fn demo_drag() -> Option<(f32, f32)> {
     })
 }
 
-/// `FPE_PAN="dx,dy"`：启动后套用一次模拟平移（仅 debug 构建）。
-///
-/// 与中键拖动走同一个 `OrbitCamera::pan_by`：目标点离开屏幕中央，
-/// 用于验证「中心不再锁死在地面」以及抬头看天的效果。
-#[cfg(debug_assertions)]
-fn demo_pan() -> Option<(f32, f32)> {
-    use std::sync::OnceLock;
-    static PAN: OnceLock<Option<(f32, f32)>> = OnceLock::new();
-    *PAN.get_or_init(|| {
-        let raw = std::env::var("FPE_PAN").ok()?;
-        let (x, y) = raw.split_once(',')?;
-        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-    })
-}
-
 /// `FPE_VIEW="经度,纬度,俯仰,距离"`：启动后套用一次视角，用于自动化截图。
 #[cfg(debug_assertions)]
 fn demo_view() -> Option<(f32, f32, f32, f32)> {
@@ -1141,6 +1114,14 @@ fn demo_view() -> Option<(f32, f32, f32, f32)> {
         let mut next = || it.next()?.trim().parse::<f32>().ok();
         Some((next()?, next()?, next()?, next()?))
     })
+}
+
+/// `FPE_ROLL="度"`：启动后套用一次滚转（绕视线轴的方位），用于复验歪头效果。
+#[cfg(debug_assertions)]
+fn demo_roll() -> Option<f32> {
+    use std::sync::OnceLock;
+    static ROLL: OnceLock<Option<f32>> = OnceLock::new();
+    *ROLL.get_or_init(|| std::env::var("FPE_ROLL").ok()?.trim().parse().ok())
 }
 
 /// `FPE_TOOL=<名字>`：启动时选中指定笔刷，用于自动化截图复验新工具。
