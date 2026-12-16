@@ -122,16 +122,15 @@ impl ApplicationHandler for App {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
-                        // 中键只动「镜头」：上下 = 俯仰，左右 = 绕视线轴滚转；
-                        // 右键才去转球体（改目标点经纬度）。
-                        // 两者都不改变视线指向，目标点始终留在画面中央。
+                        // 中键只转「相机本身」：上下 = 俯仰，左右 = 绕视线轴滚转；
+                        // 相机坐标一动不动，右键才是绕目标点转球体。
                         if self.middle_down {
-                            session.camera.tilt_by(dy);
+                            session.camera.pitch_by(dy);
                             session.camera.bearing_by(dx);
                         } else {
                             use winit::keyboard::ModifiersState as M;
                             if self.modifiers.contains(M::SHIFT) {
-                                session.camera.tilt_by(dy);
+                                session.camera.pitch_by(dy);
                             } else if self.modifiers.contains(M::CONTROL) {
                                 session.camera.bearing_by(dx);
                             } else {

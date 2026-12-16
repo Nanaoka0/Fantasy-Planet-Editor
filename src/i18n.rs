@@ -100,10 +100,13 @@ mod tests {
             "view.title",
             "view.longitude",
             "view.latitude",
-            "view.tilt",
+            "view.pitch",
+            "view.pitch_hint",
             "view.roll",
             "view.height",
             "view.height_hint",
+            "view.distance",
+            "view.distance_hint",
             "status.ready",
         ] {
             assert!(lang.has(key), "缺少必需键: {key}");

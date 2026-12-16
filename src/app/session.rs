@@ -167,7 +167,8 @@ impl Session {
 
         let mut camera = OrbitCamera::default();
         camera.planet_radius = editor.planet_radius_m;
-        camera.distance = editor.planet_radius_m * 3.2;
+        camera.height = editor.planet_radius_m * 2.2;
+        camera.distance = camera.height;
         camera.viewport_h = height as f32;
 
         let mut session = Self {
@@ -571,7 +572,8 @@ impl Session {
     pub fn reset_camera(&mut self, editor: &Editor) {
         self.camera = OrbitCamera::default();
         self.camera.planet_radius = editor.planet_radius_m;
-        self.camera.distance = editor.planet_radius_m * 3.2;
+        self.camera.height = editor.planet_radius_m * 2.2;
+        self.camera.distance = self.camera.height;
     }
 
     /// 滚轮缩放：以光标下的地表点为焦点，Google Earth 那样“指着哪放大哪”。
@@ -602,16 +604,18 @@ impl Session {
         if std::mem::take(&mut editor.view_dirty) {
             self.camera
                 .set_lonlat_deg(editor.view_lon_deg, editor.view_lat_deg);
-            self.camera.set_tilt_deg(editor.view_tilt_deg);
+            self.camera.set_pitch_deg(editor.view_pitch_deg);
             self.camera.set_bearing_deg(editor.view_bearing_deg);
-            // 高度要在俯仰之后设：倾斜越大，同样高度对应的距离越远。
-            self.camera.set_altitude_m(editor.view_height_km * 1000.0);
+            // 高度先落地，再把距离夹进 `[高度, 2R + 高度]`。
+            self.camera.set_height_m(editor.view_height_km * 1000.0);
+            self.camera.set_distance_m(editor.view_distance_km * 1000.0);
         }
         editor.view_lon_deg = (self.camera.lon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
         editor.view_lat_deg = self.camera.lat.to_degrees();
-        editor.view_tilt_deg = self.camera.tilt.to_degrees();
+        editor.view_pitch_deg = self.camera.pitch.to_degrees();
         editor.view_bearing_deg = self.camera.bearing.to_degrees();
         editor.view_height_km = self.camera.altitude() / 1000.0;
+        editor.view_distance_km = self.camera.distance / 1000.0;
     }
 
     /// 把导出任务丢到后台线程。
@@ -761,16 +765,16 @@ impl Session {
             self.camera.reset_north();
         }
 
-        // 自动化截图：`FPE_VIEW="经度,纬度,俯仰,距离(R)"` 只在启动后套用一次。
+        // 自动化截图：`FPE_VIEW="经度,纬度,俯仰,高度(R)"` 只在启动后套用一次。
         #[cfg(debug_assertions)]
         {
             use std::sync::atomic::{AtomicBool, Ordering};
             static APPLIED: AtomicBool = AtomicBool::new(false);
             if !APPLIED.swap(true, Ordering::Relaxed) {
-                if let Some((lon, lat, tilt, zoom)) = demo_view() {
+                if let Some((lon, lat, pitch, zoom)) = demo_view() {
                     // 直接改相机，随后 `sync_view` 会把数字写回面板。
                     self.camera.set_lonlat_deg(lon, lat);
-                    self.camera.set_tilt_deg(tilt);
+                    self.camera.set_pitch_deg(pitch);
                     self.camera.set_zoom(zoom);
                 }
                 if let Some(roll) = demo_roll() {
@@ -820,7 +824,7 @@ impl Session {
         }
 
         // 自动化验证：`FPE_MIDDLE="dx,dy"` 启动后套用一次中键拖动（俯仰 + 滚转）。
-        // 只动镜头、不转球体：日志里经纬度必须保持不变。
+        // 只转镜头、不移动相机：日志里经纬度和 `eye` 必须保持不变。
         #[cfg(debug_assertions)]
         {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -828,15 +832,17 @@ impl Session {
             if !APPLIED.swap(true, Ordering::Relaxed) {
                 if let Some((dx, dy)) = demo_middle() {
                     let before = (self.camera.lon, self.camera.lat);
-                    self.camera.tilt_by(dy);
+                    let eye = self.camera.eye();
+                    self.camera.pitch_by(dy);
                     self.camera.bearing_by(dx);
                     println!(
-                        "[middle] dx={dx} dy={dy} -> tilt={:.1}° roll={:.1}°，lon={:.2} lat={:.2}（地面未动: {}）",
-                        self.camera.tilt.to_degrees(),
+                        "[middle] dx={dx} dy={dy} -> pitch={:.1}° roll={:.1}°，lon={:.2} lat={:.2}（球体未动: {}，相机未动: {}）",
+                        self.camera.pitch.to_degrees(),
                         self.camera.bearing.to_degrees(),
                         self.camera.lon.to_degrees(),
                         self.camera.lat.to_degrees(),
                         before == (self.camera.lon, self.camera.lat),
+                        (self.camera.eye() - eye).length() < 1e-3,
                     );
                 }
             }
@@ -1126,7 +1132,10 @@ fn demo_drag() -> Option<(f32, f32)> {
     })
 }
 
-/// `FPE_VIEW="经度,纬度,俯仰,距离"`：启动后套用一次视角，用于自动化截图。
+/// `FPE_VIEW="经度,纬度,俯仰,高度(R)"`：启动后套用一次视角，用于自动化截图。
+///
+/// 第 3 个数是镜头自身的俯仰（度），第 4 个数是相机离球心的高度（星球半径倍数，
+/// `set_zoom`），所以 `1.6` = 相机在 1.6 R 处。
 #[cfg(debug_assertions)]
 fn demo_view() -> Option<(f32, f32, f32, f32)> {
     use std::sync::OnceLock;

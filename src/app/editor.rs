@@ -52,12 +52,14 @@ pub struct Editor {
     pub view_lon_deg: f32,
     /// 视点纬度。
     pub view_lat_deg: f32,
-    /// 俯仰：0 = 正上方俯视。
-    pub view_tilt_deg: f32,
+    /// 镜头自身的俯仰：0 = 正对目标点，正数抬头。
+    pub view_pitch_deg: f32,
     /// 滚转：绕视线轴的方位，0 = 正北朝上。
     pub view_bearing_deg: f32,
     /// 相机离地高度（公里），可直接填。
     pub view_height_km: f32,
+    /// 相机到目标点的距离（公里），可直接填；不能小于高度。
+    pub view_distance_km: f32,
     /// 界面上的视角滑块被改过，需要写回相机（每帧开头 / 结尾各消费一次）。
     pub view_dirty: bool,
     /// 请求重新生成地形（每帧开头消费）。
@@ -102,10 +104,11 @@ impl Default for Editor {
             // 与 `OrbitCamera::default()` 保持一致：lon = 90° - 34.4°，lat = 20°
             view_lon_deg: 55.6,
             view_lat_deg: 20.05,
-            view_tilt_deg: 0.0,
+            view_pitch_deg: 0.0,
             view_bearing_deg: 0.0,
-            // 相机默认在 3.2 R，离地 2.2 R。
+            // 相机默认在 3.2 R，离地 2.2 R、离目标点 2.2 R（垂直俯视）。
             view_height_km: DEFAULT_PLANET_RADIUS_M * 2.2 / 1000.0,
+            view_distance_km: DEFAULT_PLANET_RADIUS_M * 2.2 / 1000.0,
             view_dirty: false,
             regenerate: false,
             reset_view: false,
@@ -151,12 +154,14 @@ mod tests {
         let e = Editor::default();
         let mut c = crate::render::camera::OrbitCamera::default();
         c.planet_radius = DEFAULT_PLANET_RADIUS_M;
-        c.distance = DEFAULT_PLANET_RADIUS_M * 3.2;
+        c.height = DEFAULT_PLANET_RADIUS_M * 2.2;
+        c.distance = c.height;
         assert!((e.view_lon_deg - c.lon.to_degrees()).abs() < 0.1);
         assert!((e.view_lat_deg - c.lat.to_degrees()).abs() < 0.1);
-        assert!((e.view_tilt_deg - c.tilt.to_degrees()).abs() < 0.1);
+        assert!((e.view_pitch_deg - c.pitch.to_degrees()).abs() < 0.1);
         assert!((e.view_bearing_deg - c.bearing.to_degrees()).abs() < 0.1);
         assert!((e.view_height_km - c.altitude() / 1000.0).abs() < 0.1);
+        assert!((e.view_distance_km - c.distance / 1000.0).abs() < 0.1);
     }
 
     #[test]

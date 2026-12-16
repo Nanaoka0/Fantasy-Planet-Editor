@@ -250,9 +250,10 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         view_changed |= ui
             .add(egui::Slider::new(&mut editor.view_lat_deg, -90.0..=90.0).suffix("°"))
             .changed();
-        ui.label(lang.t("view.tilt"));
+        ui.label(lang.t("view.pitch"));
         view_changed |= ui
-            .add(egui::Slider::new(&mut editor.view_tilt_deg, 0.0..=90.0).suffix("°"))
+            .add(egui::Slider::new(&mut editor.view_pitch_deg, -90.0..=90.0).suffix("°"))
+            .on_hover_text(lang.t("view.pitch_hint"))
             .changed();
         ui.label(lang.t("view.roll"));
         view_changed |= ui
@@ -273,6 +274,23 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                     .suffix(" km"),
             )
             .on_hover_text(lang.t("view.height_hint"))
+            .changed();
+        // 距离和高度是两个独立的数：高度是海拔，距离是到目标点有多远。
+        // 两者由相机位置联系在一起，但都可以直接填，互不覆盖（越界才夹）。
+        ui.label(lang.t("view.distance"));
+        let max_dist_km = editor.planet_radius_m * 31.0 / 1000.0;
+        let dkm = editor.view_distance_km;
+        let dspeed = (dkm * 0.01).clamp(0.05, 500.0);
+        view_changed |= ui
+            .add_sized(
+                [ui.available_width(), 20.0],
+                egui::DragValue::new(&mut editor.view_distance_km)
+                    .speed(dspeed)
+                    .range(0.0..=max_dist_km)
+                    .max_decimals(1)
+                    .suffix(" km"),
+            )
+            .on_hover_text(lang.t("view.distance_hint"))
             .changed();
         if view_changed {
             editor.view_dirty = true;
