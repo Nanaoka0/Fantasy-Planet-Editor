@@ -819,6 +819,29 @@ impl Session {
             }
         }
 
+        // 自动化验证：`FPE_MIDDLE="dx,dy"` 启动后套用一次中键拖动（俯仰 + 滚转）。
+        // 只动镜头、不转球体：日志里经纬度必须保持不变。
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static APPLIED: AtomicBool = AtomicBool::new(false);
+            if !APPLIED.swap(true, Ordering::Relaxed) {
+                if let Some((dx, dy)) = demo_middle() {
+                    let before = (self.camera.lon, self.camera.lat);
+                    self.camera.tilt_by(dy);
+                    self.camera.bearing_by(dx);
+                    println!(
+                        "[middle] dx={dx} dy={dy} -> tilt={:.1}° roll={:.1}°，lon={:.2} lat={:.2}（地面未动: {}）",
+                        self.camera.tilt.to_degrees(),
+                        self.camera.bearing.to_degrees(),
+                        self.camera.lon.to_degrees(),
+                        self.camera.lat.to_degrees(),
+                        before == (self.camera.lon, self.camera.lat),
+                    );
+                }
+            }
+        }
+
         // 撤销/重做：领域层换好 CPU 数据，这里只负责把脏矩形重新传上 GPU。
         if std::mem::take(&mut editor.undo_requested) {
             if let Some(field) = Arc::get_mut(&mut self.heights) {
@@ -1122,6 +1145,18 @@ fn demo_roll() -> Option<f32> {
     use std::sync::OnceLock;
     static ROLL: OnceLock<Option<f32>> = OnceLock::new();
     *ROLL.get_or_init(|| std::env::var("FPE_ROLL").ok()?.trim().parse().ok())
+}
+
+/// `FPE_MIDDLE="dx,dy"`：启动后套用一次中键拖动（上下俯仰、左右滚转）。
+#[cfg(debug_assertions)]
+fn demo_middle() -> Option<(f32, f32)> {
+    use std::sync::OnceLock;
+    static MIDDLE: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    *MIDDLE.get_or_init(|| {
+        let raw = std::env::var("FPE_MIDDLE").ok()?;
+        let (x, y) = raw.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    })
 }
 
 /// `FPE_TOOL=<名字>`：启动时选中指定笔刷，用于自动化截图复验新工具。

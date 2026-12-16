@@ -118,19 +118,25 @@ impl ApplicationHandler for App {
                 // 中键永远不会被界面用到（egui 里没有中键拖动的手势），所以
                 // 中键拖动**不看** `consumed`：即使 egui 把事件算作「已消费」，
                 // 也要让相机转起来，否则中键会整个失灵。
-                if (self.middle_down) || (!consumed && self.right_down) {
+                if self.middle_down || (!consumed && self.right_down) {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
-                        // 右键和中键都是旋转相机；Shift 上下俯仰；Ctrl 绕视线轴滚转。
-                        // 视线始终指向目标点，所以目标点不会被拖出画面。
-                        use winit::keyboard::ModifiersState as M;
-                        if self.modifiers.contains(M::SHIFT) {
+                        // 中键只动「镜头」：上下 = 俯仰，左右 = 绕视线轴滚转；
+                        // 右键才去转球体（改目标点经纬度）。
+                        // 两者都不改变视线指向，目标点始终留在画面中央。
+                        if self.middle_down {
                             session.camera.tilt_by(dy);
-                        } else if self.modifiers.contains(M::CONTROL) {
                             session.camera.bearing_by(dx);
                         } else {
-                            session.camera.orbit(dx, dy);
+                            use winit::keyboard::ModifiersState as M;
+                            if self.modifiers.contains(M::SHIFT) {
+                                session.camera.tilt_by(dy);
+                            } else if self.modifiers.contains(M::CONTROL) {
+                                session.camera.bearing_by(dx);
+                            } else {
+                                session.camera.orbit(dx, dy);
+                            }
                         }
                     }
                 }
