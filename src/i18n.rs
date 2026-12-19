@@ -102,6 +102,8 @@ mod tests {
             "view.latitude",
             "view.pitch",
             "view.pitch_hint",
+            "view.yaw",
+            "view.yaw_hint",
             "view.roll",
             "view.height",
             "view.height_hint",

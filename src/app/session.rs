@@ -167,8 +167,8 @@ impl Session {
 
         let mut camera = OrbitCamera::default();
         camera.planet_radius = editor.planet_radius_m;
-        camera.height = editor.planet_radius_m * 2.2;
-        camera.distance = camera.height;
+        camera.height = 0.0;
+        camera.distance = editor.planet_radius_m * 2.2;
         camera.viewport_h = height as f32;
 
         let mut session = Self {
@@ -572,8 +572,8 @@ impl Session {
     pub fn reset_camera(&mut self, editor: &Editor) {
         self.camera = OrbitCamera::default();
         self.camera.planet_radius = editor.planet_radius_m;
-        self.camera.height = editor.planet_radius_m * 2.2;
-        self.camera.distance = self.camera.height;
+        self.camera.height = 0.0;
+        self.camera.distance = editor.planet_radius_m * 2.2;
     }
 
     /// 滚轮缩放：以光标下的地表点为焦点，Google Earth 那样“指着哪放大哪”。
@@ -605,16 +605,18 @@ impl Session {
             self.camera
                 .set_lonlat_deg(editor.view_lon_deg, editor.view_lat_deg);
             self.camera.set_pitch_deg(editor.view_pitch_deg);
+            self.camera.set_yaw_deg(editor.view_yaw_deg);
             self.camera.set_bearing_deg(editor.view_bearing_deg);
-            // 高度先落地，再把距离夹进 `[高度, 2R + 高度]`。
+            // 目标高度和相机距离是两个独立的数，先后顺序无所谓。
             self.camera.set_height_m(editor.view_height_km * 1000.0);
             self.camera.set_distance_m(editor.view_distance_km * 1000.0);
         }
         editor.view_lon_deg = (self.camera.lon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
         editor.view_lat_deg = self.camera.lat.to_degrees();
         editor.view_pitch_deg = self.camera.pitch.to_degrees();
+        editor.view_yaw_deg = self.camera.yaw.to_degrees();
         editor.view_bearing_deg = self.camera.bearing.to_degrees();
-        editor.view_height_km = self.camera.altitude() / 1000.0;
+        editor.view_height_km = self.camera.height / 1000.0;
         editor.view_distance_km = self.camera.distance / 1000.0;
     }
 
@@ -823,7 +825,7 @@ impl Session {
             }
         }
 
-        // 自动化验证：`FPE_MIDDLE="dx,dy"` 启动后套用一次中键拖动（俯仰 + 滚转）。
+        // 自动化验证：`FPE_MIDDLE="dx,dy"` 启动后套用一次中键拖动（俯仰 + 摆头）。
         // 只转镜头、不移动相机：日志里经纬度和 `eye` 必须保持不变。
         #[cfg(debug_assertions)]
         {
@@ -834,10 +836,11 @@ impl Session {
                     let before = (self.camera.lon, self.camera.lat);
                     let eye = self.camera.eye();
                     self.camera.pitch_by(dy);
-                    self.camera.bearing_by(dx);
+                    self.camera.yaw_by(dx);
                     println!(
-                        "[middle] dx={dx} dy={dy} -> pitch={:.1}° roll={:.1}°，lon={:.2} lat={:.2}（球体未动: {}，相机未动: {}）",
+                        "[middle] dx={dx} dy={dy} -> pitch={:.1}° yaw={:.1}° roll={:.1}°，lon={:.2} lat={:.2}（球体未动: {}，相机未动: {}）",
                         self.camera.pitch.to_degrees(),
+                        self.camera.yaw.to_degrees(),
                         self.camera.bearing.to_degrees(),
                         self.camera.lon.to_degrees(),
                         self.camera.lat.to_degrees(),

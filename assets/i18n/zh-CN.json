@@ -36,13 +36,15 @@
   "view.longitude": "经度",
   "view.latitude": "纬度",
   "view.pitch": "俯仰",
-  "view.pitch_hint": "镜头自身的俯仰：0 = 正对目标点，正数抬头、负数低头（中键上下拖动）",
+  "view.pitch_hint": "镜头自身的俯仰：0 = 垂直向下看目标点，正数抬头（中键上下拖动，往下拖 = 低头）",
+  "view.yaw": "摆头",
+  "view.yaw_hint": "镜头自身的摆头：0 = 正前方，正数向右看（中键左右拖动，往右拖 = 向右看）",
   "view.roll": "滚转",
-  "view.height": "高度",
-  "view.height_hint": "相机离球面的高度，可直接输入数字（公里）。这是海拔，不是到目标点的距离",
-  "view.distance": "距离",
-  "view.distance_hint": "相机到目标点的距离（公里）。和高度互相独立，但不能小于高度",
-  "view.hint": "右键拖动旋转球体 · 中键拖动转相机（俯仰 + 滚转）· Shift+右键俯仰 · Ctrl+右键滚转 · 滚轮缩放 · 高度/距离可分别填写",
+  "view.height": "目标高度",
+  "view.height_hint": "目标点离球面的高度，可直接输入数字（公里）。0 = 球面（半径 R），与海平面无关",
+  "view.distance": "相机距离",
+  "view.distance_hint": "相机到目标点的直线距离（公里）。相机在目标点正上方；和目标高度互相独立",
+  "view.hint": "右键拖动旋转球体 · 中键拖动原地转相机（俯仰 + 摆头）· Shift+右键俯仰 · Ctrl+右键滚转 · 滚轮缩放 · 目标高度/相机距离可分别填写",
 
   "action.generate": "生成星球",
   "action.export": "导出贴图",
@@ -80,5 +82,5 @@
 
   "hint.shift_invert": "按住 Shift 反向",
   "hint.scroll_zoom": "滚轮缩放",
-  "hint.right_drag": "右键拖动转球体（可过极点）· 中键拖动原地转相机（俯仰 + 滚转）"
+  "hint.right_drag": "右键拖动转球体（可过极点）· 中键拖动原地转相机（俯仰 + 摆头）"
 }

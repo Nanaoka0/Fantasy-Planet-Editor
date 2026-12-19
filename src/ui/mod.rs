@@ -255,12 +255,17 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
             .add(egui::Slider::new(&mut editor.view_pitch_deg, -90.0..=90.0).suffix("°"))
             .on_hover_text(lang.t("view.pitch_hint"))
             .changed();
+        ui.label(lang.t("view.yaw"));
+        view_changed |= ui
+            .add(egui::Slider::new(&mut editor.view_yaw_deg, -180.0..=180.0).suffix("°"))
+            .on_hover_text(lang.t("view.yaw_hint"))
+            .changed();
         ui.label(lang.t("view.roll"));
         view_changed |= ui
             .add(egui::Slider::new(&mut editor.view_bearing_deg, -180.0..=180.0).suffix("°"))
             .changed();
         ui.label(lang.t("view.height"));
-        // 直接填高度（公里）；拖动时步长随高度变化：贴地精细、远景粗糙。
+        // 目标点离球面的高度（公里）；拖动步长随数值变化：低空精细、高空粗糙。
         let max_km = editor.planet_radius_m * 29.0 / 1000.0;
         let km = editor.view_height_km;
         let speed = (km * 0.01).clamp(0.05, 500.0);
@@ -275,10 +280,10 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
             )
             .on_hover_text(lang.t("view.height_hint"))
             .changed();
-        // 距离和高度是两个独立的数：高度是海拔，距离是到目标点有多远。
-        // 两者由相机位置联系在一起，但都可以直接填，互不覆盖（越界才夹）。
+        // 距离和高度是两个独立的数：高度是目标点离球面有多高（0 = 球面），
+        // 距离是相机到目标点有多远。相机始终在目标点正上方，互不覆盖。
         ui.label(lang.t("view.distance"));
-        let max_dist_km = editor.planet_radius_m * 31.0 / 1000.0;
+        let max_dist_km = editor.planet_radius_m * 30.0 / 1000.0;
         let dkm = editor.view_distance_km;
         let dspeed = (dkm * 0.01).clamp(0.05, 500.0);
         view_changed |= ui

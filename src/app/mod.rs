@@ -122,11 +122,11 @@ impl ApplicationHandler for App {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
-                        // 中键只转「相机本身」：上下 = 俯仰，左右 = 绕视线轴滚转；
+                        // 中键只转「相机本身」：上下 = 俯仰，左右 = 摆头；
                         // 相机坐标一动不动，右键才是绕目标点转球体。
                         if self.middle_down {
                             session.camera.pitch_by(dy);
-                            session.camera.bearing_by(dx);
+                            session.camera.yaw_by(dx);
                         } else {
                             use winit::keyboard::ModifiersState as M;
                             if self.modifiers.contains(M::SHIFT) {
