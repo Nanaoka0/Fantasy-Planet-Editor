@@ -30,8 +30,11 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// 整数哈希：把 (x, y, z, seed) 混成一个 32 位数。
+///
+/// 公开给 `gen` 领域层做确定性随机（板块种子、液滴起点等），
+/// 与 `assets/shaders/terrain_gen.wgsl` 的 `hash3` 逐位对应。
 #[inline]
-fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+pub fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
     let mut h = seed;
     h = h.wrapping_add(x as u32).wrapping_mul(0x27d4_eb2d);
     h = h.wrapping_add(y as u32).wrapping_mul(0x1656_67b1);
@@ -42,6 +45,12 @@ fn hash3(x: i32, y: i32, z: i32, seed: u32) -> u32 {
     h = h.wrapping_mul(0xc2b2_ae35);
     h ^= h >> 16;
     h
+}
+
+/// 哈希 → `[0, 1)` 浮点数（取高 24 位，f32 精确可表示）。
+#[inline]
+pub fn hash01(h: u32) -> f32 {
+    (h >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
 /// 12 个立方体棱方向的梯度函数（标准 improved noise）。

@@ -6,7 +6,9 @@
 use crate::edit::brush::Brush;
 use crate::edit::undo::UndoStack;
 pub use crate::edit::Tool;
-use crate::gen::terrain::TerrainParams;
+use crate::gen::terrain::{
+    TerrainParams, DEFAULT_LAND_FRACTION, DEFAULT_MOUNTAIN_AMOUNT,
+};
 use crate::planet::bake::ExportPreset;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
 
@@ -32,6 +34,10 @@ pub struct Editor {
     pub brush: Brush,
     pub planet_radius_m: f32,
     pub sea_level_m: f32,
+    /// 目标陆地比例（0..1）：越大洲越大、海越小（生成时按分位数标定海岸线阈值）。
+    pub land_fraction: f32,
+    /// 山脉强度（0..1）：缩放板块汇聚边界上的造山带高度。
+    pub mountain_amount: f32,
     /// 当前显示用的每面高度图分辨率。8192 是最终目标，M1 先用低分辨率。
     pub display_res: u32,
     /// 最终导出分辨率（M5 才真正用到）。
@@ -41,8 +47,10 @@ pub struct Editor {
     pub use_gpu: bool,
     /// 最近一次生成耗时（毫秒），由会话写入，供状态栏显示。
     pub gen_ms: Option<f32>,
-    /// 最近一次生成是否真的走了 GPU。
+    /// 最近一次生成是否真的走了 GPU（基础合成在 GPU 上跑）。
     pub gen_on_gpu: bool,
+    /// 最近一次生成的河网段数（有向边数），状态栏显示用。
+    pub river_edges: usize,
     /// 最近一帧的耗时（毫秒，指数滑动平均），由会话写入。
     pub frame_ms: f32,
     /// 光标命中处的地表海拔（米）；`None` 表示鼠标不在星球上。
@@ -95,12 +103,15 @@ impl Default for Editor {
             brush: Brush::default(),
             planet_radius_m: DEFAULT_PLANET_RADIUS_M,
             sea_level_m: 0.0,
+            land_fraction: DEFAULT_LAND_FRACTION,
+            mountain_amount: DEFAULT_MOUNTAIN_AMOUNT,
             display_res: 2048,
             export_res: DEFAULT_FACE_RES,
             seed: 2026,
             use_gpu: true,
             gen_ms: None,
             gen_on_gpu: false,
+            river_edges: 0,
             frame_ms: 0.0,
             hover_elev_m: None,
             // 与 `OrbitCamera::default()` 保持一致：lon = 90° - 34.4°，lat = 20°
@@ -134,6 +145,10 @@ impl Editor {
         TerrainParams {
             seed: self.seed,
             sea_level: self.sea_level_m,
+            land_fraction: self.land_fraction,
+            mountain_amount: self.mountain_amount,
+            // 侵蚀/水文按米计算，必须跟随星球半径，不能写死地球常数。
+            radius_m: self.planet_radius_m,
             ..Default::default()
         }
     }
@@ -172,9 +187,15 @@ mod tests {
         let mut e = Editor::default();
         e.seed = 42;
         e.sea_level_m = -120.0;
+        e.land_fraction = 0.6;
+        e.mountain_amount = 0.3;
+        e.planet_radius_m = 3_000_000.0;
         let p = e.terrain_params();
         assert_eq!(p.seed, 42);
         assert_eq!(p.sea_level, -120.0);
+        assert_eq!(p.land_fraction, 0.6);
+        assert_eq!(p.mountain_amount, 0.3);
+        assert_eq!(p.radius_m, 3_000_000.0);
     }
 
     #[test]

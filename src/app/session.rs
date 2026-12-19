@@ -11,7 +11,8 @@ use crate::edit::apply::{apply_dab_recorded, DabStrength, StrokeCtx, NO_DIRTY};
 use crate::edit::brush::stroke_dabs;
 use crate::edit::undo::StrokeRecorder;
 use crate::export::{self, ExportOptions, ExportReport};
-use crate::gen::terrain::generate_faces;
+use crate::gen::hydrology::RiverNetwork;
+use crate::gen::pipeline;
 use crate::i18n::Lang;
 use crate::planet::cube::Face;
 use crate::planet::height::{DirtyRect, HeightField, HeightRange};
@@ -87,6 +88,8 @@ pub struct Session {
     /// 用 `Arc` 是为了让导出线程持有一份只读快照：导出期间不复制 800 MB，
     /// 也不加锁——主线程只是**禁止编辑**，读取（拾取/光标）仍然并发安全。
     heights: Arc<HeightField>,
+    /// 当前地形的河网矢量（§4.6：独立于高度图保存，导出时烧进彩色贴图）。
+    rivers: RiverNetwork,
     /// 正在运行的导出任务；`None` 表示没有导出。
     export_rx: Option<mpsc::Receiver<(Arc<HeightField>, Result<ExportReport, String>)>>,
     /// 左键是否按住（按住 = 正在刷地形）。
@@ -189,6 +192,7 @@ impl Session {
                 crate::DEFAULT_HALO,
                 HeightRange::DEFAULT,
             )),
+            rivers: RiverNetwork::default(),
             export_rx: None,
             painting: false,
             stroke: None,
@@ -226,14 +230,19 @@ impl Session {
         self.planet.resize(&self.device, width, height);
     }
 
-    /// 消费编辑器的"待重新生成"标记：GPU compute 优先，任何一步不支持就回退 CPU。
+    /// 消费编辑器的"待重新生成"标记：跑 M6 生成管线
+    /// （基础合成 → 侵蚀 → 水文/河网 → 河流 U 形下切 → 气候 → 显示分辨率）。
+    ///
+    /// GPU 只在「显示分辨率 ≤ 2048 且开关打开」时负责第一步基础合成；
+    /// 侵蚀、水文、气候固定走 CPU + rayon（见 `gen::pipeline`）。
     pub fn regenerate(&mut self, editor: &mut Editor) {
         // 导出线程正拿着旧高度场的只读快照：此时替换/编辑会踩到它。
         // 界面已经禁用了生成按钮，这里再兜一层。
         if self.export_rx.is_some() {
             return;
         }
-        let res = editor.display_res;
+        let res = editor.display_res.max(2);
+        let core_res = res.min(pipeline::MAX_CORE_RES);
         let params = editor.terrain_params();
         let started = Instant::now();
 
@@ -255,9 +264,12 @@ impl Session {
             ));
         }
 
-        let gpu_ready = editor.use_gpu && self.terrain_gen.as_ref().is_some_and(|g| g.supports(res));
-
-        if gpu_ready {
+        // GPU 基础合成：必须直接写进与生成分辨率同尺寸的渲染纹理并读回，
+        // 所以只在 res == core_res（≤ 2048）时可用；更高显示分辨率走 CPU 合成再升采样。
+        let gpu_ready = res == core_res
+            && editor.use_gpu
+            && self.terrain_gen.as_ref().is_some_and(|g| g.supports(core_res));
+        let base = if gpu_ready {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("terrain-gen-encoder"),
             });
@@ -269,35 +281,48 @@ impl Session {
                     queue,
                     &mut encoder,
                     self.planet.height_texture(),
-                    res,
+                    core_res,
                     &params,
                 );
             queue.submit(Some(encoder.finish()));
-            // 等 GPU 真正写完：既给出真实耗时，也保证本帧渲染能读到新地形。
+            // 等 GPU 真正写完再读回：后续侵蚀/水文在 CPU 上要用这份基础高度。
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
-
-            // 把 GPU 结果读回 CPU 高度场。代价是一次 6×res²×4 字节的传输
-            // （2048² 约 100 MB），换来拾取和笔刷不需要任何 GPU 同步。
-            let faces = self.readback_heights(res);
-            Arc::get_mut(&mut self.heights)
-                .expect("导出期间已禁止 regenerate，Arc 应当独占")
-                .set_all_meters(&faces);
+            Some(self.readback_heights(core_res))
         } else {
-            let faces = generate_faces(res, &params);
-            Arc::get_mut(&mut self.heights)
-                .expect("导出期间已禁止 regenerate，Arc 应当独占")
-                .set_all_meters(&faces);
-            self.planet.upload(device, queue, res, &faces);
-        }
+            None
+        };
 
+        let generated = match base {
+            Some(base) => pipeline::generate_from_base(res, base, &params),
+            None => pipeline::generate(res, &params),
+        };
+
+        // CPU 权威高度场 + 渲染纹理都换成管线最终结果（侵蚀/河谷/升采样之后）。
+        Arc::get_mut(&mut self.heights)
+            .expect("导出期间已禁止 regenerate，Arc 应当独占")
+            .set_all_meters(&generated.faces);
+        self.planet.upload(device, queue, res, &generated.faces);
+
+        self.rivers = generated.rivers;
         editor.gen_on_gpu = gpu_ready;
+        editor.river_edges = self.rivers.edges.len();
         editor.gen_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
 
+        let t = generated.timings;
         println!(
-            "[gen] {}² × 6 用时 {:.1} ms（{}）",
+            "[gen] 显示 {}² × 6 / 生成 {}² 用时 {:.1} ms（{}；基础 {:.0} / 侵蚀 {:.0} / 水文 {:.0} / 下切 {:.0} / 气候 {:.0} / 升采样 {:.0} ms；河网 {} 节点 {} 边）",
             res,
+            core_res,
             editor.gen_ms.unwrap(),
-            if gpu_ready { "GPU" } else { "CPU" }
+            if gpu_ready { "GPU 基础 + CPU 管线" } else { "CPU" },
+            t.base_ms,
+            t.erosion_ms,
+            t.hydrology_ms,
+            t.carve_ms,
+            t.climate_ms,
+            t.upsample_ms,
+            self.rivers.node_dirs.len(),
+            self.rivers.edges.len(),
         );
     }
 
@@ -641,6 +666,7 @@ impl Session {
             sea_level_m: editor.sea_level_m,
             seed: editor.seed,
             out_dir: export_dir(),
+            rivers: self.rivers.clone(),
         };
 
         editor.export_running = true;

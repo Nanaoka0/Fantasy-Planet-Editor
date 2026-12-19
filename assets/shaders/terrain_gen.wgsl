@@ -17,7 +17,8 @@ struct GenParams {
     sea_level: f32,
     continent_scale: f32,
     mountain_amount: f32,
-    _pad: f32,
+    /// 陆地比例分位数阈值，由 CPU `terrain::calibrate_land_threshold` 算好传入。
+    threshold: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: GenParams;
@@ -203,6 +204,121 @@ fn smoothstep01(e0: f32, e1: f32, x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// ---------------------------------------------------------------------------
+// 球面板块构造：与 `src/gen/tectonics.rs` 逐项对应。
+// 板块中心/速度用抖动 Fibonacci 球现场算出，不占额外 uniform。
+// ---------------------------------------------------------------------------
+
+const PLATE_COUNT: i32 = 14;
+const OROGENY_WIDTH: f32 = 0.10;
+const GOLDEN_ANGLE: f32 = 2.3999632;
+const TAU: f32 = 6.28318530718;
+
+fn hash01(h: u32) -> f32 {
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
+
+struct Plate {
+    center: vec3<f32>,
+    velocity: vec3<f32>,
+};
+
+fn plate_at(i: i32) -> Plate {
+    let n = 14.0;
+    let fi = f32(i);
+    let z = 1.0 - 2.0 * (fi + 0.5) / n;
+    let r = sqrt(max(1.0 - z * z, 0.0));
+    let jitter = (hash01(hash3(i, 0, 0, u.seed)) - 0.5) * 0.9;
+    let phi = GOLDEN_ANGLE * fi + jitter;
+    let center = vec3<f32>(r * cos(phi), z, r * sin(phi));
+
+    let ang = hash01(hash3(i, 1, 0, u.seed)) * TAU;
+    let raw = vec3<f32>(cos(ang), 0.35 * sin(ang + 1.3), sin(ang));
+    var velocity = raw - center * dot(raw, center);
+    velocity = normalize(velocity);
+    let speed = 0.45 + 0.55 * hash01(hash3(i, 2, 0, u.seed));
+    return Plate(center, velocity * speed);
+}
+
+struct TectonicSample {
+    boundary: f32,
+    convergence: f32,
+    orogeny: f32,
+    rift: f32,
+};
+
+/// 最近 4 块板 softmax 加权，三叉点连续（对应 Rust `TectonicField::sample`）。
+fn tectonic_sample(dir_in: vec3<f32>) -> TectonicSample {
+    let d = normalize(dir_in);
+
+    var top_i = array<i32, 4>(0, 0, 0, 0);
+    var top_d = array<f32, 4>(-1e30, -1e30, -1e30, -1e30);
+    var top_c = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    var top_v = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+
+    for (var i = 0; i < PLATE_COUNT; i = i + 1) {
+        let p = plate_at(i);
+        let dot_d = dot(p.center, d);
+        if (dot_d > top_d[3]) {
+            var j = 3;
+            loop {
+                if (j <= 0) { break; }
+                if (dot_d > top_d[j - 1]) {
+                    top_i[j] = top_i[j - 1];
+                    top_d[j] = top_d[j - 1];
+                    top_c[j] = top_c[j - 1];
+                    top_v[j] = top_v[j - 1];
+                    j = j - 1;
+                } else {
+                    break;
+                }
+            }
+            top_i[j] = i;
+            top_d[j] = dot_d;
+            top_c[j] = p.center;
+            top_v[j] = p.velocity;
+        }
+    }
+
+    let best_dot = top_d[0];
+    let gap = max(best_dot - top_d[1], 0.0);
+    let boundary = 1.0 - smoothstep01(0.0, OROGENY_WIDTH, gap);
+
+    let tau = 0.03;
+    var w = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    for (var k = 0; k < 4; k = k + 1) {
+        w[k] = exp((top_d[k] - best_dot) / tau);
+    }
+
+    var pair_w = 0.0;
+    var pair_sum = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        for (var j = i + 1; j < 4; j = j + 1) {
+            let wij = w[i] * w[j];
+            if (wij >= 1e-9) {
+                var toward = top_c[j] - top_c[i];
+                toward = toward - d * dot(toward, d);
+                let len = length(toward);
+                pair_w = pair_w + wij;
+                if (len > 1e-6) {
+                    let vrel = top_v[i] - top_v[j];
+                    pair_sum = pair_sum + wij * dot(vrel, toward / len);
+                }
+            }
+        }
+    }
+    let convergence = select(0.0, clamp(pair_sum / (pair_w * 0.9), -1.0, 1.0), pair_w > 0.0);
+
+    var orogeny = 0.0;
+    var rift = 0.0;
+    if (convergence > 0.0) {
+        orogeny = boundary * convergence;
+    } else {
+        rift = boundary * -convergence;
+    }
+    return TectonicSample(boundary, convergence, orogeny, rift);
+}
+
 /// 单点高度（米，相对海平面）。对应 Rust `terrain::height_at`。
 fn height_at(dir: vec3<f32>) -> f32 {
     let s = u.continent_scale;
@@ -210,30 +326,47 @@ fn height_at(dir: vec3<f32>) -> f32 {
     // 大陆形状：域扭曲 + 低频 fBm
     let warped = domain_warp(dir, 1.7 * s, 0.45);
     let continent = fbm(warped * s, 6u, 2.0, 0.5);
+    let cc = continent - u.threshold;
 
-    // 山脉：脊状噪声，只在大陆上生效
-    let ridge = ridged(warped * (2.6 * s) + vec3<f32>(11.3), 5u, 2.1, 0.5, 2.2);
+    let plate = tectonic_sample(dir);
+
+    // 造山带宽度调制：让边界带断续、弯曲成弧
+    let belt_noise = fbm(warped * (4.2 * s) + vec3<f32>(3.1, 7.7, 1.9), 3u, 2.0, 0.5);
+    let belt_var = clamp(0.70 + 0.50 * belt_noise, 0.20, 1.30);
+    let orogeny = clamp(plate.orogeny * belt_var, 0.0, 1.0);
+    let rift = plate.rift;
+
+    // 山脉细节：大尺度脊线 + 中尺度破碎山脊
+    let ridge = ridged(warped * (3.3 * s) + vec3<f32>(11.3, 5.0, 2.0), 5u, 2.1, 0.5, 2.2);
+    let ridge2 = ridged(warped * (7.6 * s) + vec3<f32>(5.1, 2.3, 9.4), 4u, 2.1, 0.55, 2.0);
 
     // 细节起伏
     let detail = fbm(dir * 22.0, 4u, 2.0, 0.55);
 
-    let land = smoothstep01(-0.02, 0.30, continent);
-    // 让海洋略多于陆地
-    let cc = continent - 0.10;
+    // 大陆内部盆地（克拉通凹陷）
+    let basin_noise = fbm(warped * (1.15 * s) + vec3<f32>(41.0, 13.0, 7.0), 4u, 2.0, 0.55);
+    let basin = smoothstep01(0.05, 0.55, basin_noise);
 
-    var h: f32;
+    let a = abs(cc);
+    let detail_amp = 50.0 + 170.0 * smoothstep01(0.0, 0.08, a);
+    var h = detail * detail_amp;
+
     if (cc < 0.0) {
-        // 海底：越负越深，加入缓坡
-        h = cc * 6200.0 + detail * 250.0;
+        // 海洋：越远离海岸越深；张裂边界抬成洋中脊，汇聚边界压出海沟。
+        let offshore = smoothstep01(0.0, 0.18, -cc);
+        h = h - (-cc) * 7200.0;
+        h = h + rift * 1200.0 * offshore;
+        h = h - plate.orogeny * 900.0 * offshore;
+        h = min(h, 0.0);
     } else {
-        let base = cc * 1800.0;
-        let mountains = cc * (400.0 + 8200.0 * ridge * u.mountain_amount) * land;
-        h = base + mountains + detail * 180.0 * land;
-    }
-
-    // 海岸线附近压平一点，避免"悬崖入海"
-    if (abs(h) < 400.0) {
-        h = h * 0.85;
+        // 陆地：海岸平原 + 板块汇聚带山脉 + 板块内盆地 / 张裂谷地。
+        let inland = smoothstep01(0.0, 0.08, cc);
+        h = h + cc * 1500.0;
+        h = h + orogeny * u.mountain_amount * 10500.0
+            * (0.28 + 0.72 * ridge) * (0.42 + 0.58 * ridge2) * (0.35 + 0.65 * inland);
+        h = h + orogeny * 800.0 * inland;
+        h = h - basin * 780.0 * smoothstep01(0.0, 0.22, cc) * (1.0 - 0.8 * orogeny);
+        h = h - rift * 650.0 * smoothstep01(0.0, 0.18, cc);
     }
 
     return clamp(h, -11000.0, 9000.0) - u.sea_level;

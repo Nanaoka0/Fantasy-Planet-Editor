@@ -1,24 +1,40 @@
-//! 地形高度生成。
+//! 地形高度生成：大陆 + 板块造山带 + 盆地合成。
 //!
-//! 直接按球面方向采样 3D 噪声，因此六张面之间天然连续，不需要接缝处理。
-//! 这一版是 CPU 实现（rayon 并行），M2 会迁移到 GPU compute。
+//! 直接按球面方向采样 3D 噪声与板块场，因此六张面之间天然连续，
+//! 不需要接缝处理。这里只生成**基础高度**；侵蚀、水文、气候在
+//! `gen::pipeline` 里依次往后接。
+//!
+//! 公式与 `assets/shaders/terrain_gen.wgsl` 逐函数对应（GPU 基础地形路径），
+//! 改动任何一项都必须两边同步。
 
 use glam::Vec3;
 use rayon::prelude::*;
 
+use crate::gen::tectonics::TectonicField;
 use crate::planet::cube::{dir_from_texel, Face};
 use crate::planet::noise::{domain_warp, fbm, ridged, Fbm, Perlin3};
+
+/// 默认陆地比例（大尺度分类阈值按这个分位数标定）。
+pub const DEFAULT_LAND_FRACTION: f32 = 0.42;
+/// 默认山脉强度。
+pub const DEFAULT_MOUNTAIN_AMOUNT: f32 = 0.85;
+/// 默认大陆尺度（越大越破碎）。
+pub const DEFAULT_CONTINENT_SCALE: f32 = 1.5;
 
 /// 高度生成参数。
 #[derive(Clone, Copy, Debug)]
 pub struct TerrainParams {
     pub seed: u32,
-    /// 海平面（米）。
+    /// 海平面偏移（米）：高度会减去它，使世界坐标 0 相对海平面。
     pub sea_level: f32,
+    /// 目标陆地比例（0..1）。分类阈值按分位数标定，所以改它确实是「海陆比」。
+    pub land_fraction: f32,
     /// 大陆尺度，越大越破碎。
     pub continent_scale: f32,
     /// 山脉强度，0~1。
     pub mountain_amount: f32,
+    /// 星球半径（米）。侵蚀坡长、河流宽度等物理量按它换算，不写死地球常数。
+    pub radius_m: f32,
 }
 
 impl Default for TerrainParams {
@@ -26,48 +42,74 @@ impl Default for TerrainParams {
         Self {
             seed: 2026,
             sea_level: 0.0,
-            continent_scale: 1.5,
-            mountain_amount: 0.85,
+            land_fraction: DEFAULT_LAND_FRACTION,
+            continent_scale: DEFAULT_CONTINENT_SCALE,
+            mountain_amount: DEFAULT_MOUNTAIN_AMOUNT,
+            radius_m: crate::DEFAULT_PLANET_RADIUS_M,
         }
     }
 }
 
 #[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// 生成六个面的高度图，单位为米。
-pub fn generate_faces(res: u32, params: &TerrainParams) -> Vec<Vec<f32>> {
-    Face::ALL
-        .par_iter()
-        .map(|&face| generate_face(res, face, params))
-        .collect()
+/// 大陆形态噪声（未减阈值）：域扭曲 + 6 层 fBm。
+///
+/// WGSL 里 `continent_raw` 逐项对应：`fbm(warped * s, 6, 2.0, 0.5)`。
+#[inline]
+pub fn continent_raw(noise: &Perlin3, dir: Vec3, s: f32) -> f32 {
+    let warped = domain_warp(noise, dir, 1.7 * s, 0.45);
+    fbm(
+        noise,
+        warped * s,
+        Fbm {
+            octaves: 6,
+            lacunarity: 2.0,
+            gain: 0.5,
+        },
+    )
 }
 
-/// 生成单个面。
-pub fn generate_face(res: u32, face: Face, params: &TerrainParams) -> Vec<f32> {
+/// 按目标陆地比例标定大陆阈值：在 4096 个均匀方向上取分位数。
+///
+/// 标定只跑一次，结果作为 `land_threshold` 传给 CPU 合成与 GPU 着色器。
+pub fn calibrate_land_threshold(params: &TerrainParams) -> f32 {
+    let land = params.land_fraction.clamp(0.0, 1.0);
+    if land <= 0.0 {
+        return 2.0;
+    }
+    if land >= 1.0 {
+        return -2.0;
+    }
+    const N: usize = 4096;
     let noise = Perlin3::new(params.seed);
-    let mut out = vec![0.0f32; (res as usize) * (res as usize)];
-
-    out.par_chunks_mut(res as usize)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for x in 0..res {
-                let dir = dir_from_texel(face, x as i32, y as i32, res);
-                row[x as usize] = height_at(&noise, dir, params);
-            }
-        });
-
-    out
+    let s = params.continent_scale;
+    let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let mut vals = [0.0f32; N];
+    for (i, v) in vals.iter_mut().enumerate() {
+        let y = 1.0 - (i as f32 + 0.5) / N as f32 * 2.0;
+        let r = (1.0 - y * y).max(0.0).sqrt();
+        let theta = golden * i as f32;
+        let dir = Vec3::new(r * theta.cos(), y, r * theta.sin());
+        *v = continent_raw(&noise, dir, s);
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((1.0 - land) * (N - 1) as f32).round() as usize;
+    vals[idx.min(N - 1)]
 }
 
-/// 单点高度（米）。
-pub fn height_at(noise: &Perlin3, dir: Vec3, params: &TerrainParams) -> f32 {
+/// 单点基础高度（米，世界坐标：海平面 0，已含 `-sea_level`）。
+pub fn height_at(
+    noise: &Perlin3,
+    tectonics: &TectonicField,
+    threshold: f32,
+    dir: Vec3,
+    params: &TerrainParams,
+) -> f32 {
     let s = params.continent_scale;
-
-    // 大陆形状：域扭曲 + 低频 fBm
     let warped = domain_warp(noise, dir, 1.7 * s, 0.45);
     let continent = fbm(
         noise,
@@ -78,17 +120,44 @@ pub fn height_at(noise: &Perlin3, dir: Vec3, params: &TerrainParams) -> f32 {
             gain: 0.5,
         },
     );
+    let cc = continent - threshold;
 
-    // 山脉：脊状噪声，只在大陆上生效
+    let plate = tectonics.sample(dir);
+
+    // 造山带宽度调制：让边界带断续、弯曲成弧，而不是等宽的一条带。
+    let belt_noise = fbm(
+        noise,
+        warped * (4.2 * s) + Vec3::new(3.1, 7.7, 1.9),
+        Fbm {
+            octaves: 3,
+            lacunarity: 2.0,
+            gain: 0.5,
+        },
+    );
+    let belt_var = (0.70 + 0.50 * belt_noise).clamp(0.20, 1.30);
+    let orogeny = (plate.orogeny * belt_var).clamp(0.0, 1.0);
+    let rift = plate.rift;
+
+    // 山脉细节：大尺度脊线 + 中尺度破碎山脊
     let ridge = ridged(
         noise,
-        warped * (2.6 * s) + Vec3::splat(11.3),
+        warped * (3.3 * s) + Vec3::new(11.3, 5.0, 2.0),
         Fbm {
             octaves: 5,
             lacunarity: 2.1,
             gain: 0.5,
         },
         2.2,
+    );
+    let ridge2 = ridged(
+        noise,
+        warped * (7.6 * s) + Vec3::new(5.1, 2.3, 9.4),
+        Fbm {
+            octaves: 4,
+            lacunarity: 2.1,
+            gain: 0.55,
+        },
+        2.0,
     );
 
     // 细节起伏
@@ -102,31 +171,96 @@ pub fn height_at(noise: &Perlin3, dir: Vec3, params: &TerrainParams) -> f32 {
         },
     );
 
-    let land = smoothstep(-0.02, 0.30, continent);
-    // 让海洋略多于陆地
-    let cc = continent - 0.10;
+    // 大陆内部盆地（克拉通凹陷）
+    let basin_noise = fbm(
+        noise,
+        warped * (1.15 * s) + Vec3::new(41.0, 13.0, 7.0),
+        Fbm {
+            octaves: 4,
+            lacunarity: 2.0,
+            gain: 0.55,
+        },
+    );
+    let basin = smoothstep(0.05, 0.55, basin_noise);
 
-    let mut h = if cc < 0.0 {
-        // 海底：越负越深，加入缓坡
-        cc * 6200.0 + detail * 250.0
+    let a = cc.abs();
+    let detail_amp = 50.0 + 170.0 * smoothstep(0.0, 0.08, a);
+    let mut h = detail * detail_amp;
+
+    if cc < 0.0 {
+        // 海洋：越远离海岸越深；张裂边界抬成洋中脊，汇聚边界压出海沟。
+        let offshore = smoothstep(0.0, 0.18, -cc);
+        h -= (-cc) * 7200.0;
+        h += rift * 1200.0 * offshore;
+        h -= plate.orogeny * 900.0 * offshore;
+        h = h.min(0.0);
     } else {
-        let base = cc * 1800.0;
-        let mountains =
-            cc * (400.0 + 8200.0 * ridge * params.mountain_amount) * land;
-        base + mountains + detail * 180.0 * land
-    };
-
-    // 海岸线附近压平一点，避免出现"悬崖入海"
-    if h.abs() < 400.0 {
-        h = h * 0.85;
+        // 陆地：海岸平原 + 板块汇聚带山脉 + 板块内盆地 / 张裂谷地。
+        let inland = smoothstep(0.0, 0.08, cc);
+        h += cc * 1500.0;
+        h += orogeny
+            * params.mountain_amount
+            * 10_500.0
+            * (0.28 + 0.72 * ridge)
+            * (0.42 + 0.58 * ridge2)
+            * (0.35 + 0.65 * inland);
+        h += orogeny * 800.0 * inland;
+        h -= basin * 780.0 * smoothstep(0.0, 0.22, cc) * (1.0 - 0.8 * orogeny);
+        h -= rift * 650.0 * smoothstep(0.0, 0.18, cc);
     }
 
     h.clamp(-11_000.0, 9_000.0) - params.sea_level
 }
 
+/// 生成六个面的基础高度图（米）。
+pub fn generate_faces(res: u32, params: &TerrainParams) -> Vec<Vec<f32>> {
+    let noise = Perlin3::new(params.seed);
+    let tectonics = TectonicField::new(params.seed);
+    let threshold = calibrate_land_threshold(params);
+    Face::ALL
+        .par_iter()
+        .map(|&face| generate_face_with(res, face, &noise, &tectonics, threshold, params))
+        .collect()
+}
+
+/// 生成单个面（按目标随机种子内部标定阈值）。
+pub fn generate_face(res: u32, face: Face, params: &TerrainParams) -> Vec<f32> {
+    let noise = Perlin3::new(params.seed);
+    let tectonics = TectonicField::new(params.seed);
+    let threshold = calibrate_land_threshold(params);
+    generate_face_with(res, face, &noise, &tectonics, threshold, params)
+}
+
+/// 用已准备好的噪声/板块/阈值生成单个面（供批量生成复用）。
+pub fn generate_face_with(
+    res: u32,
+    face: Face,
+    noise: &Perlin3,
+    tectonics: &TectonicField,
+    threshold: f32,
+    params: &TerrainParams,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; (res as usize) * (res as usize)];
+    out.par_chunks_mut(res as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..res {
+                let dir = dir_from_texel(face, x as i32, y as i32, res);
+                row[x as usize] = height_at(noise, tectonics, threshold, dir, params);
+            }
+        });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn land_ratio(faces: &[Vec<f32>]) -> f32 {
+        let total: usize = faces.iter().map(|f| f.len()).sum();
+        let land = faces.iter().flatten().filter(|&&h| h > 0.0).count();
+        land as f32 / total as f32
+    }
 
     #[test]
     fn heights_are_in_range() {
@@ -171,17 +305,32 @@ mod tests {
     fn has_both_land_and_ocean() {
         let p = TerrainParams::default();
         let faces = generate_faces(48, &p);
-        let total: usize = faces.iter().map(|f| f.len()).sum();
-        let land = faces
-            .iter()
-            .flat_map(|f| f.iter())
-            .filter(|&&h| h > 0.0)
-            .count();
-        let ratio = land as f32 / total as f32;
+        let ratio = land_ratio(&faces);
         assert!(
             (0.15..0.75).contains(&ratio),
             "陆地比例不合理: {ratio}"
         );
+    }
+
+    #[test]
+    fn land_fraction_parameter_moves_the_coastline() {
+        // 大样本下陆地比例应跟随参数（低分辨率只做宽松范围断言）。
+        let land = TerrainParams {
+            land_fraction: 0.62,
+            ..Default::default()
+        };
+        let sea = TerrainParams {
+            land_fraction: 0.22,
+            ..Default::default()
+        };
+        let r_land = land_ratio(&generate_faces(64, &land));
+        let r_sea = land_ratio(&generate_faces(64, &sea));
+        assert!(
+            r_land > r_sea + 0.22,
+            "陆地比例参数没生效: land={r_land}, sea={r_sea}"
+        );
+        assert!((0.42..0.82).contains(&r_land), "land 比例偏差过大: {r_land}");
+        assert!((0.08..0.45).contains(&r_sea), "sea 比例偏差过大: {r_sea}");
     }
 
     /// 六个面的高度分布必须彼此接近：任何一面明显不同都说明该面 UV 映射
@@ -207,20 +356,94 @@ mod tests {
 
     #[test]
     fn seam_between_faces_is_continuous() {
-        // 沿 +X 面右边缘与相邻面采样，高度必须相近（同一方向附近）
+        // 同一球面方向换一种方式算出来的高度必须一致。
         let p = TerrainParams::default();
         let noise = Perlin3::new(p.seed);
+        let tectonics = TectonicField::new(p.seed);
+        let threshold = calibrate_land_threshold(&p);
         let res = 64;
+        let mut max_jump = 0.0f32;
         for i in 0..res {
             let dir_a = dir_from_texel(Face::Px, res as i32 - 1, i as i32, res);
             let (face_b, s, t) = crate::planet::cube::face_st_from_dir(dir_a);
             let dir_b = crate::planet::cube::dir_from_face_st(face_b, s, t);
-            let ha = height_at(&noise, dir_a, &p);
-            let hb = height_at(&noise, dir_b, &p);
-            assert!(
-                (ha - hb).abs() < 1.0,
-                "跨面高度不连续: {ha} vs {hb}"
-            );
+            let ha = height_at(&noise, &tectonics, threshold, dir_a, &p);
+            let hb = height_at(&noise, &tectonics, threshold, dir_b, &p);
+            max_jump = max_jump.max((ha - hb).abs());
         }
+        assert!(max_jump < 1.0, "跨面高度不连续: {max_jump}");
+    }
+
+    #[test]
+    fn mountain_belts_stand_above_plate_interiors() {
+        // 统计板块汇聚边界上（orogeny 高）与板块内部的地表高度：
+        // 样本足够多时，造山带平均应明显高于内部。
+        let p = TerrainParams::default();
+        let noise = Perlin3::new(p.seed);
+        let tectonics = TectonicField::new(p.seed);
+        let threshold = calibrate_land_threshold(&p);
+        let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+        let mut belt_land = (0.0f64, 0.0f64); // (sum, count)
+        let mut inner_land = (0.0f64, 0.0f64);
+        for i in 0..12_000 {
+            let y = 1.0 - (i as f32 + 0.5) / 12_000.0 * 2.0;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden * i as f32;
+            let dir = Vec3::new(r * theta.cos(), y, r * theta.sin());
+            let plate = tectonics.sample(dir);
+            let h = height_at(&noise, &tectonics, threshold, dir, &p).max(0.0);
+            if plate.orogeny > 0.22 {
+                belt_land.0 += h as f64;
+                belt_land.1 += 1.0;
+            } else if plate.boundary < 0.01 {
+                inner_land.0 += h as f64;
+                inner_land.1 += 1.0;
+            }
+        }
+        let belt_mean = belt_land.0 / belt_land.1.max(1.0);
+        let inner_mean = inner_land.0 / inner_land.1.max(1.0);
+        println!("造山带平均 {belt_mean:.0} m，板块内部平均 {inner_mean:.0} m");
+        assert!(belt_land.1 > 100.0 && inner_land.1 > 100.0, "样本不足");
+        assert!(
+            belt_mean > inner_mean + 350.0,
+            "山脉没成带: belt={belt_mean:.0} m, interior={inner_mean:.0} m"
+        );
+    }
+
+    #[test]
+    fn mountain_amount_scales_relief() {
+        let low = TerrainParams {
+            mountain_amount: 0.0,
+            ..Default::default()
+        };
+        let high = TerrainParams {
+            mountain_amount: 1.0,
+            ..Default::default()
+        };
+        let max_of = |p: &TerrainParams| {
+            generate_faces(48, p)
+                .iter()
+                .flatten()
+                .cloned()
+                .fold(f32::MIN, f32::max)
+        };
+        let max_low = max_of(&low);
+        let max_high = max_of(&high);
+        println!("山脉强度 0 → 最高 {max_low:.0} m；1 → 最高 {max_high:.0} m");
+        assert!(
+            max_high > max_low + 1500.0,
+            "山脉强度没放大高差: {max_low:.0} vs {max_high:.0}"
+        );
+    }
+
+    #[test]
+    fn sea_level_shifts_heights() {
+        let p = TerrainParams {
+            sea_level: 300.0,
+            ..Default::default()
+        };
+        let faces = generate_faces(32, &p);
+        let max = faces.iter().flatten().cloned().fold(f32::MIN, f32::max);
+        assert!(max <= 9_000.0 - 300.0 + 1e-3, "海平面偏移未生效: {max}");
     }
 }

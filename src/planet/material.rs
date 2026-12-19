@@ -30,6 +30,9 @@ const ROCK: Vec3 = Vec3::new(0.38, 0.35, 0.31);
 const DARK_ROCK: Vec3 = Vec3::new(0.24, 0.22, 0.20);
 const SNOW: Vec3 = Vec3::new(0.93, 0.95, 0.98);
 
+/// 河流水面颜色（导出时沿河网矢量烧进彩色经纬图；与海水同色系、略偏青）。
+pub const RIVER: Vec3 = Vec3::new(0.16, 0.45, 0.62);
+
 /// 水面之下。
 #[inline]
 pub fn is_water(height_m: f32, sea_level_m: f32) -> bool {

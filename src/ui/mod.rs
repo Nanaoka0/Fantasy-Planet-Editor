@@ -201,6 +201,15 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         ui.label(lang.t("planet.sea_level"));
         ui.add(egui::Slider::new(&mut editor.sea_level_m, -4_000.0..=4_000.0).suffix(" m"));
 
+        ui.label(lang.t("planet.land_fraction"));
+        ui.add(
+            egui::Slider::new(&mut editor.land_fraction, 0.05..=0.95)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+        );
+
+        ui.label(lang.t("planet.mountain_amount"));
+        ui.add(egui::Slider::new(&mut editor.mountain_amount, 0.0..=1.5));
+
         ui.separator();
         ui.label(lang.t("planet.display_res"));
         egui::ComboBox::from_id_salt("display_res")

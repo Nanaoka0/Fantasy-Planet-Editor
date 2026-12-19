@@ -26,6 +26,8 @@
 
   "planet.radius": "星球半径",
   "planet.sea_level": "海平面",
+  "planet.land_fraction": "海陆比（陆地占比）",
+  "planet.mountain_amount": "山脉强度",
   "planet.resolution": "每面分辨率",
   "planet.display_res": "显示分辨率",
   "planet.use_gpu": "GPU 生成",
@@ -65,7 +67,7 @@
   "export.files": "个文件",
 
   "status.ready": "就绪",
-  "status.stage": "M5 经纬图导出",
+  "status.stage": "M6 自动生成管线",
   "status.gen": "生成",
   "status.gpu": "GPU",
   "status.cpu": "CPU",

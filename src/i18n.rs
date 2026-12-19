@@ -110,6 +110,14 @@ mod tests {
             "view.focal",
             "view.focal_hint",
             "status.ready",
+            "planet.radius",
+            "planet.sea_level",
+            "planet.land_fraction",
+            "planet.mountain_amount",
+            "planet.display_res",
+            "planet.use_gpu",
+            "planet.regenerate",
+            "planet.seed",
         ] {
             assert!(lang.has(key), "缺少必需键: {key}");
         }

@@ -1,3 +1,8 @@
-//! 地形生成管线。
-
+//! 行星生成管线。
+pub mod climate;
+pub mod erosion;
+pub mod field;
+pub mod hydrology;
+pub mod pipeline;
+pub mod tectonics;
 pub mod terrain;

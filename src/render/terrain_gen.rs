@@ -22,7 +22,8 @@ struct GenParams {
     sea_level: f32,
     continent_scale: f32,
     mountain_amount: f32,
-    _pad: f32,
+    /// 陆地比例分位数阈值（与 `terrain::calibrate_land_threshold` 同值）。
+    threshold: f32,
 }
 
 /// uniform 动态偏移必须按 `min_uniform_buffer_offset_alignment`（通常 256）对齐。
@@ -170,6 +171,7 @@ impl TerrainGen {
         }
 
         let (padded_row, row_stride) = Self::row_layout(res);
+        let threshold = crate::gen::terrain::calibrate_land_threshold(params);
 
         for face in 0..6u32 {
             let p = GenParams {
@@ -180,7 +182,7 @@ impl TerrainGen {
                 sea_level: params.sea_level,
                 continent_scale: params.continent_scale,
                 mountain_amount: params.mountain_amount,
-                _pad: 0.0,
+                threshold,
             };
             queue.write_buffer(
                 &self.params_buf,

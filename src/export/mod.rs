@@ -26,8 +26,9 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
+use crate::gen::hydrology::RiverNetwork;
 use crate::planet::bake::{self, ExportPreset};
-use crate::planet::equirect::EquirectGrid;
+use crate::planet::equirect::{self, EquirectGrid};
 use crate::planet::height::HeightField;
 use crate::planet::material;
 
@@ -41,6 +42,9 @@ pub struct ExportOptions {
     pub sea_level_m: f32,
     pub seed: u32,
     pub out_dir: PathBuf,
+    /// 河流矢量（§4.6）：高度图里只有河谷，河面在导出彩色图时才烧进去。
+    /// 空网络表示不画河。
+    pub rivers: RiverNetwork,
 }
 
 /// 导出结果，供状态栏与日志展示。
@@ -74,7 +78,16 @@ pub fn export(field: &HeightField, opts: &ExportOptions) -> Result<ExportReport,
 
     // --- 1. 经纬高度网格 + 彩色图（彩色图也从高度派生坡度）---
     let heights = bake::bake_heights(field, grid);
-    let albedo = bake_albedo(grid, &heights, opts);
+    let mut albedo = bake_albedo(grid, &heights, opts);
+    // 河网矢量烧进彩色图（高度图里仍只有 U 形谷，不含河面）
+    paint_rivers(
+        &mut albedo,
+        &heights,
+        grid,
+        &opts.rivers,
+        opts.planet_radius_m,
+        opts.sea_level_m,
+    );
     let bake_ms = bake_started.elapsed().as_secs_f32() * 1000.0;
 
     // --- 2. 16-bit 高度图（可选）---
@@ -119,6 +132,110 @@ pub fn export(field: &HeightField, opts: &ExportOptions) -> Result<ExportReport,
         opts.out_dir.display()
     );
     Ok(report)
+}
+
+/// 沿河网矢量把河面烧进彩色经纬图（像素空间打椭圆印，经度方向按 `1/cos(lat)` 拉宽）。
+///
+/// - 节点按 `width_m` 给宽度，边在上下游节点之间线性插值补点，保证线段连续；
+/// - 只在海面以上的像素着色（海面已有海洋色，河到海岸自然「汇入海」）；
+/// - 每个印是一个 α 随距离衰减的软边椭圆，重叠后河道中心饱和、两岸柔和。
+fn paint_rivers(
+    albedo: &mut [u8],
+    heights: &[f32],
+    grid: EquirectGrid,
+    rivers: &RiverNetwork,
+    radius_m: f32,
+    sea_level_m: f32,
+) {
+    if rivers.node_dirs.is_empty() {
+        return;
+    }
+    let w = grid.width as usize;
+    let h = grid.height as usize;
+    if albedo.len() < w * h * 3 || heights.len() < w * h {
+        return;
+    }
+    let radius_m = radius_m.max(1.0);
+    // 一个纬向像素对应的地面米数。
+    let meters_per_px = (std::f32::consts::PI / h as f32) * radius_m;
+    let target = material::to_rgb8(material::RIVER);
+
+    let stamp = |albedo: &mut [u8], dir: glam::Vec3, width_m: f32| {
+        if !(width_m > 0.0) || !dir.is_finite() {
+            return;
+        }
+        let (u, v) = equirect::equirect_uv_from_dir(dir);
+        let cx = u * w as f32;
+        let cy = v * h as f32;
+        let cos_lat = dir.y.clamp(-1.0, 1.0).asin().cos().max(0.03);
+        // 河半宽（像素）：至少 0.55 px，保证细河不断线。
+        let r_lat = (width_m * 0.5 / meters_per_px).max(0.55);
+        // 经度方向可适当放宽，但限制在半个地球以内。
+        let r_lon = (r_lat / cos_lat).min(w as f32 * 0.25);
+        let y0 = ((cy - r_lat - 1.0).floor() as i32).max(0);
+        let y1 = ((cy + r_lat + 1.0).ceil() as i32).min(h as i32 - 1);
+        let x0 = (cx - r_lon - 1.5).floor() as i32;
+        let x1 = (cx + r_lon + 1.5).ceil() as i32;
+        for y in y0..=y1 {
+            let dy = (y as f32 + 0.5 - cy) / r_lat;
+            let dy2 = dy * dy;
+            if dy2 >= 1.0 {
+                continue;
+            }
+            let row = y as usize * w;
+            for xi in x0..=x1 {
+                let dx = (xi as f32 + 0.5 - cx) / r_lon;
+                let q2 = dx * dx + dy2;
+                if q2 >= 1.0 {
+                    continue;
+                }
+                let x = xi.rem_euclid(w as i32) as usize;
+                let idx = row + x;
+                if heights[idx] < sea_level_m {
+                    continue;
+                }
+                let alpha = ((1.0 - q2).sqrt() * 0.9).clamp(0.0, 1.0);
+                let p = idx * 3;
+                for k in 0..3 {
+                    let c = albedo[p + k] as f32;
+                    let blended = c + (target[k] as f32 - c) * alpha;
+                    albedo[p + k] = blended.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    };
+
+    for (i, &dir) in rivers.node_dirs.iter().enumerate() {
+        let width = rivers.width_m.get(i).copied().unwrap_or(0.0);
+        stamp(albedo, dir, width);
+    }
+
+    // 边：按像素长度补点，避免上游→下游之间出现断线。
+    for &[ia, ib] in &rivers.edges {
+        let (Some(&da), Some(&db)) = (rivers.node_dirs.get(ia as usize), rivers.node_dirs.get(ib as usize))
+        else {
+            continue;
+        };
+        let wa = rivers.width_m.get(ia as usize).copied().unwrap_or(0.0);
+        let wb = rivers.width_m.get(ib as usize).copied().unwrap_or(0.0);
+        let (ua, va) = equirect::equirect_uv_from_dir(da);
+        let (ub, vb) = equirect::equirect_uv_from_dir(db);
+        let mut du = ub - ua;
+        if du > 0.5 {
+            du -= 1.0;
+        } else if du < -0.5 {
+            du += 1.0;
+        }
+        let dv = vb - va;
+        let dist_px = ((du * w as f32).powi(2) + (dv * h as f32).powi(2)).sqrt();
+        let steps = (dist_px / 0.75).ceil().clamp(1.0, 256.0) as usize;
+        for k in 1..steps {
+            let t = k as f32 / steps as f32;
+            let dir = da.lerp(db, t).normalize_or_zero();
+            let width = wa + (wb - wa) * t;
+            stamp(albedo, dir, width);
+        }
+    }
 }
 
 fn file_len(dir: &Path, name: &str) -> Result<u64, String> {
@@ -212,6 +329,16 @@ mod tests {
         dir
     }
 
+    fn flat_field(res: u32, meters: f32) -> HeightField {
+        let mut f = HeightField::new(res, 4);
+        let range = f.range();
+        let data = vec![range.to_u16(meters); (res * res) as usize];
+        for face in Face::ALL {
+            f.face_mut(face).write_res(&data);
+        }
+        f
+    }
+
     fn options(dir: PathBuf, preset: ExportPreset, width: u32) -> ExportOptions {
         ExportOptions {
             width,
@@ -220,7 +347,68 @@ mod tests {
             sea_level_m: 0.0,
             seed: 7,
             out_dir: dir,
+            rivers: RiverNetwork::default(),
         }
+    }
+
+    #[test]
+    fn rivers_are_burned_into_albedo_above_sea_only() {
+        let field = flat_field(16, 1500.0);
+        let dir_no = temp_dir();
+        let dir_yes = temp_dir();
+
+        // 一条过赤道 0° 经线（+X 方向）的河，宽到在 128×64 图上约 2–3 像素。
+        let river_dir = glam::Vec3::X;
+        let mut net = RiverNetwork::default();
+        net.node_dirs.push(river_dir);
+        net.width_m.push(1_500_000.0);
+        net.flow_acc.push(10_000.0);
+
+        let plain = export(&field, &options(dir_no.clone(), ExportPreset::Albedo, 128)).unwrap();
+        let mut with_river_opts = options(dir_yes.clone(), ExportPreset::Albedo, 128);
+        with_river_opts.rivers = net;
+        let painted = export(&field, &with_river_opts).unwrap();
+        assert_eq!(plain.files.len(), 1);
+        assert_eq!(painted.files.len(), 1);
+
+        let a = image::open(dir_no.join("planet_7_128x64.png")).unwrap().to_rgb8();
+        let b = image::open(dir_yes.join("planet_7_128x64.png")).unwrap().to_rgb8();
+        // 赤道 0°（u=0.5 -> x=64；v=0.5 -> y=31/32 交界）
+        let px = b.get_pixel(64, 31).0;
+        let base = a.get_pixel(64, 31).0;
+        assert_ne!(px, base, "河道像素没有被烧进彩色图");
+        assert!(
+            px[2] as u32 > px[0] as u32 + 30,
+            "河道像素应呈水蓝色: {px:?}（原色 {base:?}）"
+        );
+        // 远离河道的像素不变
+        assert_eq!(b.get_pixel(10, 10).0, a.get_pixel(10, 10).0, "河外像素被误改");
+        let _ = std::fs::remove_dir_all(&dir_no);
+        let _ = std::fs::remove_dir_all(&dir_yes);
+    }
+
+    #[test]
+    fn river_painting_skips_ocean_pixels() {
+        // demo_field 的赤道带（含 +X 方向）是海盆，河面不应盖掉海洋色。
+        let field = demo_field(32);
+        let dir_no = temp_dir();
+        let dir_yes = temp_dir();
+        let mut net = RiverNetwork::default();
+        net.node_dirs.push(glam::Vec3::X);
+        net.width_m.push(2_000_000.0);
+        net.flow_acc.push(10_000.0);
+
+        let plain = export(&field, &options(dir_no.clone(), ExportPreset::Albedo, 128)).unwrap();
+        let mut opts = options(dir_yes.clone(), ExportPreset::Albedo, 128);
+        opts.rivers = net;
+        let painted = export(&field, &opts).unwrap();
+        assert_eq!(plain.files.len(), 1);
+        assert_eq!(painted.files.len(), 1);
+        let a = image::open(dir_no.join("planet_7_128x64.png")).unwrap().to_rgb8();
+        let b = image::open(dir_yes.join("planet_7_128x64.png")).unwrap().to_rgb8();
+        assert_eq!(b.get_pixel(64, 32).0, a.get_pixel(64, 32).0, "海面被河面覆盖");
+        let _ = std::fs::remove_dir_all(&dir_no);
+        let _ = std::fs::remove_dir_all(&dir_yes);
     }
 
     #[test]
