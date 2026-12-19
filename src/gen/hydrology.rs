@@ -367,16 +367,22 @@ pub fn rasterize_rivers(
     let cell_angle = std::f32::consts::FRAC_PI_2 / res as f32;
 
     let mut carve: DeltaMap = DeltaMap::default();
-    for (i, &dir) in network.node_dirs.iter().enumerate() {
-        let width = network.width_m.get(i).copied().unwrap_or(0.0);
+
+    let width_at = |i: usize| network.width_m.get(i).copied().unwrap_or(0.0);
+    let radius_of = |width: f32| -> f32 {
+        ((width * params.bank_ratio) / radius_m).max(params.min_cells_radius * cell_angle)
+    };
+
+    // 在 dir 处按河宽刻一个 U 形截面（平底 + 平滑谷坡）。
+    // 同一 texel 被多次覆盖时取最大下切深度，不累加。
+    let mut stamp = |dir: Vec3, width: f32| {
         if !(width > 0.0) || !dir.is_finite() {
-            continue;
+            return;
         }
         let depth = (width * params.depth_ratio).clamp(params.min_depth_m, params.max_depth_m);
-        let radius_ang = ((width * params.bank_ratio) / radius_m)
-            .max(params.min_cells_radius * cell_angle);
+        let radius_ang = radius_of(width);
         if radius_ang <= 0.0 || radius_ang > 1.0 {
-            continue;
+            return;
         }
         let r_px = radius_ang / cell_angle;
 
@@ -411,8 +417,15 @@ pub fn rasterize_rivers(
                         continue;
                     }
                     let q = ang / radius_ang;
-                    let profile = (1.0 - q * q).max(0.0);
-                    let dv = depth * profile * profile;
+                    // U 形：中心约 45% 半宽内为满深度平底（河床），外侧平滑升到 0。
+                    const FLAT: f32 = 0.45;
+                    let profile = if q <= FLAT {
+                        1.0
+                    } else {
+                        let u = (1.0 - q) / (1.0 - FLAT);
+                        u * u * (3.0 - 2.0 * u)
+                    };
+                    let dv = depth * profile;
                     if dv <= 0.0 {
                         continue;
                     }
@@ -422,6 +435,44 @@ pub fn rasterize_rivers(
                     }
                 }
             }
+        }
+    };
+
+    // 先在每个节点盖章，再沿每条边按弧长加密盖章：边两端之间的通道底部
+    // 连续（只刻节点会在节点间形成一串分离的圆坑/水洼）。
+    for (i, &dir) in network.node_dirs.iter().enumerate() {
+        stamp(dir, width_at(i));
+    }
+    for &[ia, ib] in &network.edges {
+        let (ia, ib) = (ia as usize, ib as usize);
+        let (Some(&da), Some(&db)) = (network.node_dirs.get(ia), network.node_dirs.get(ib)) else {
+            continue;
+        };
+        let (wa, wb) = (width_at(ia), width_at(ib));
+        if !(wa > 0.0) || !(wb > 0.0) || !da.is_finite() || !db.is_finite() {
+            continue;
+        }
+        let dot = da.dot(db).clamp(-1.0, 1.0);
+        let angle = dot.acos();
+        if angle < 1e-6 {
+            continue;
+        }
+        // 采样间距不超过最细端谷半径的 35%，保证相邻印章的平底重叠。
+        let r_min = radius_of(wa.min(wb)).max(1e-6);
+        let steps = ((angle / (r_min * 0.35)).ceil() as usize).clamp(1, 4096);
+        if steps <= 1 {
+            continue;
+        }
+        let sin_angle = angle.sin().max(1e-6);
+        for k in 1..steps {
+            let t = k as f32 / steps as f32;
+            let dir = if angle < 1e-3 {
+                (da.lerp(db, t)).normalize_or_zero()
+            } else {
+                ((da * ((1.0 - t) * angle).sin() + db * (t * angle).sin()) / sin_angle)
+                    .normalize_or_zero()
+            };
+            stamp(dir, wa + (wb - wa) * t);
         }
     }
 
@@ -699,6 +750,38 @@ mod tests {
         );
         // 远角不受影响
         assert_eq!(h(2, 2), before, "远离河流的 texel 被挖了");
+    }
+
+    #[test]
+    fn rasterize_rivers_connects_edges_without_gaps() {
+        // 两个相距 20 格的同宽河节点 + 一条边：从一端到另一端的河道
+        // 必须连续满深度（不能只在节点处刻出分离的水洼）。
+        let res = 64;
+        let radius = 6_371_000.0f32;
+        let before = 1000.0f32;
+        let mut faces = faces_from_fn(res, |_| before);
+        let dir_a = dir_from_texel(Face::Pz, 20, 32, res);
+        let dir_b = dir_from_texel(Face::Pz, 40, 32, res);
+        let width = 4000.0f32;
+        let net = RiverNetwork {
+            node_dirs: vec![dir_a, dir_b],
+            edges: vec![[0, 1]],
+            width_m: vec![width, width],
+            flow_acc: vec![1000.0, 2000.0],
+        };
+        let cp = RiverCarveParams::default();
+        rasterize_rivers(&mut faces, res, radius, 0.0, &net, &cp);
+        let expected = width * cp.depth_ratio;
+        let row = Face::Pz as usize;
+        for x in 20..=40usize {
+            let cut = before - faces[row][32 * res as usize + x];
+            assert!(
+                cut > expected * 0.98,
+                "节点间河道断裂: x={x} cut={cut} (< {expected})"
+            );
+        }
+        // 河岸外仍保持原高度（剖面没有超出谷宽）
+        assert_eq!(faces[row][2 * res as usize + 2], before);
     }
 
     #[test]
