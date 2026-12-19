@@ -24,6 +24,10 @@ struct GenParams {
     mountain_amount: f32,
     /// 陆地比例分位数阈值（与 `terrain::calibrate_land_threshold` 同值）。
     threshold: f32,
+    /// 0 = 大陆形，1 = 群岛形，2 = 盘古大陆。
+    planet_kind: u32,
+    /// 大陆形的大陆块数（1–8）。
+    continent_count: u32,
 }
 
 /// uniform 动态偏移必须按 `min_uniform_buffer_offset_alignment`（通常 256）对齐。
@@ -183,6 +187,8 @@ impl TerrainGen {
                 continent_scale: params.continent_scale,
                 mountain_amount: params.mountain_amount,
                 threshold,
+                planet_kind: params.planet_kind.to_u32(),
+                continent_count: params.continent_count,
             };
             queue.write_buffer(
                 &self.params_buf,

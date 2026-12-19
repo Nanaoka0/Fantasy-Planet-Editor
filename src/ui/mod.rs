@@ -210,6 +210,35 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         ui.label(lang.t("planet.mountain_amount"));
         ui.add(egui::Slider::new(&mut editor.mountain_amount, 0.0..=1.5));
 
+        ui.label(lang.t("planet.kind"));
+        egui::ComboBox::from_id_salt("planet_kind")
+            .selected_text(lang.t(editor.planet_kind.label_key()))
+            .show_ui(ui, |ui| {
+                for kind in crate::gen::terrain::PlanetKind::ALL {
+                    if ui
+                        .selectable_value(&mut editor.planet_kind, kind, lang.t(kind.label_key()))
+                        .changed()
+                    {
+                        editor.regenerate = true;
+                    }
+                }
+            });
+
+        if editor.planet_kind == crate::gen::terrain::PlanetKind::Continents {
+            ui.label(lang.t("planet.continent_count"));
+            let resp = ui.add(
+                egui::Slider::new(
+                    &mut editor.continent_count,
+                    crate::gen::terrain::MIN_CONTINENT_COUNT
+                        ..=crate::gen::terrain::MAX_CONTINENT_COUNT,
+                )
+                .integer(),
+            );
+            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                editor.regenerate = true;
+            }
+        }
+
         ui.separator();
         ui.label(lang.t("planet.display_res"));
         egui::ComboBox::from_id_salt("display_res")

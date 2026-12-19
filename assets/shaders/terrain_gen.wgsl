@@ -19,6 +19,10 @@ struct GenParams {
     mountain_amount: f32,
     /// 陆地比例分位数阈值，由 CPU `terrain::calibrate_land_threshold` 算好传入。
     threshold: f32,
+    /// 星球形态：0 = 大陆形，1 = 群岛形，2 = 盘古大陆。
+    planet_kind: u32,
+    /// 大陆形的大陆块数（1–8）。
+    continent_count: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: GenParams;
@@ -319,13 +323,71 @@ fn tectonic_sample(dir_in: vec3<f32>) -> TectonicSample {
     return TectonicSample(boundary, convergence, orogeny, rift);
 }
 
+/// 第 i 块大陆的球心方向：抖动 Fibonacci 球 + 按种子整体旋转。
+/// 与 Rust `terrain::continent_center` 逐项对应。
+fn continent_center(i_in: u32, n_in: u32, seed: u32) -> vec3<f32> {
+    let nf = f32(max(n_in, 1u));
+    let fi = f32(i_in);
+    let z = 1.0 - 2.0 * (fi + 0.5) / nf;
+    let r = sqrt(max(1.0 - z * z, 0.0));
+    let jitter = (hash01(hash3(i32(i_in), 22, 0, seed)) - 0.5) * 0.8;
+    let phi = GOLDEN_ANGLE * fi + jitter;
+    let p = vec3<f32>(r * cos(phi), z, r * sin(phi));
+
+    let yaw = hash01(hash3(77, 1, 0, seed)) * TAU;
+    let tilt = (hash01(hash3(77, 2, 0, seed)) - 0.5) * PI;
+    let sy = sin(yaw);
+    let cy = cos(yaw);
+    let p1 = vec3<f32>(p.x * cy + p.z * sy, p.y, -p.x * sy + p.z * cy);
+    let st_ = sin(tilt);
+    let ct = cos(tilt);
+    return vec3<f32>(p1.x, p1.y * ct - p1.z * st_, p1.y * st_ + p1.z * ct);
+}
+
+/// 大陆场（未减阈值）。对应 Rust `terrain::continent_field_warped`。
+fn continent_field(warped: vec3<f32>, dir: vec3<f32>) -> f32 {
+    let s = u.continent_scale;
+    if (u.planet_kind == 1u) {
+        // 群岛形：高频 fBm + 岛弧脊线
+        let base = fbm(warped * (2.6 * s), 5u, 2.0, 0.52);
+        let ridge = ridged(warped * (1.7 * s) + vec3<f32>(4.3, 8.1, 2.7), 4u, 2.0, 0.5, 2.0);
+        return base * 0.68 + (ridge - 0.45) * 0.62;
+    }
+    let pangaea = u.planet_kind == 2u;
+    var n: u32 = 1u;
+    if (!pangaea) {
+        n = clamp(u.continent_count, 1u, 8u);
+    }
+    let freq = select(s, 0.85 * s, pangaea);
+    let amp = select(0.26, 0.42, pangaea);
+    let r_scale = select(1.0, 1.15, pangaea);
+    let base = fbm(warped * freq, 6u, 2.0, 0.5);
+    let r_base = 0.42 * sqrt(4.0 * PI / f32(n)) * r_scale;
+    var mask = 0.0;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let c = continent_center(i, n, u.seed);
+        let ang = acos(clamp(dot(dir, c), -1.0, 1.0));
+        var vary = 1.0;
+        if (!pangaea) {
+            vary = 0.8 + 0.4 * hash01(hash3(i32(i), 23, 0, u.seed));
+        }
+        let r = r_base * vary;
+        let t = ang / r;
+        let m = exp(-(t * t));
+        if (m > mask) {
+            mask = m;
+        }
+    }
+    return mask + amp * base;
+}
+
 /// 单点高度（米，相对海平面）。对应 Rust `terrain::height_at`。
 fn height_at(dir: vec3<f32>) -> f32 {
     let s = u.continent_scale;
 
-    // 大陆形状：域扭曲 + 低频 fBm
+    // 大陆形状：域扭曲 + 形态场（大陆块 / 群岛 / 盘古大陆）
     let warped = domain_warp(dir, 1.7 * s, 0.45);
-    let continent = fbm(warped * s, 6u, 2.0, 0.5);
+    let continent = continent_field(warped, dir);
     let cc = continent - u.threshold;
 
     let plate = tectonic_sample(dir);

@@ -7,7 +7,8 @@ use crate::edit::brush::Brush;
 use crate::edit::undo::UndoStack;
 pub use crate::edit::Tool;
 use crate::gen::terrain::{
-    TerrainParams, DEFAULT_LAND_FRACTION, DEFAULT_MOUNTAIN_AMOUNT,
+    PlanetKind, TerrainParams, DEFAULT_CONTINENT_COUNT, DEFAULT_LAND_FRACTION,
+    DEFAULT_MOUNTAIN_AMOUNT,
 };
 use crate::planet::bake::ExportPreset;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
@@ -38,6 +39,10 @@ pub struct Editor {
     pub land_fraction: f32,
     /// 山脉强度（0..1）：缩放板块汇聚边界上的造山带高度。
     pub mountain_amount: f32,
+    /// 星球形态：大陆形 / 群岛形 / 盘古大陆。
+    pub planet_kind: PlanetKind,
+    /// 大陆形星球的大陆块数（1–8）。
+    pub continent_count: u32,
     /// 当前显示用的每面高度图分辨率。8192 是最终目标，M1 先用低分辨率。
     pub display_res: u32,
     /// 最终导出分辨率（M5 才真正用到）。
@@ -105,6 +110,8 @@ impl Default for Editor {
             sea_level_m: 0.0,
             land_fraction: DEFAULT_LAND_FRACTION,
             mountain_amount: DEFAULT_MOUNTAIN_AMOUNT,
+            planet_kind: PlanetKind::Continents,
+            continent_count: DEFAULT_CONTINENT_COUNT,
             display_res: 2048,
             export_res: DEFAULT_FACE_RES,
             seed: 2026,
@@ -147,6 +154,8 @@ impl Editor {
             sea_level: self.sea_level_m,
             land_fraction: self.land_fraction,
             mountain_amount: self.mountain_amount,
+            planet_kind: self.planet_kind,
+            continent_count: self.continent_count,
             // 侵蚀/水文按米计算，必须跟随星球半径，不能写死地球常数。
             radius_m: self.planet_radius_m,
             ..Default::default()
@@ -189,12 +198,16 @@ mod tests {
         e.sea_level_m = -120.0;
         e.land_fraction = 0.6;
         e.mountain_amount = 0.3;
+        e.planet_kind = PlanetKind::Archipelago;
+        e.continent_count = 7;
         e.planet_radius_m = 3_000_000.0;
         let p = e.terrain_params();
         assert_eq!(p.seed, 42);
         assert_eq!(p.sea_level, -120.0);
         assert_eq!(p.land_fraction, 0.6);
         assert_eq!(p.mountain_amount, 0.3);
+        assert_eq!(p.planet_kind, PlanetKind::Archipelago);
+        assert_eq!(p.continent_count, 7);
         assert_eq!(p.radius_m, 3_000_000.0);
     }
 

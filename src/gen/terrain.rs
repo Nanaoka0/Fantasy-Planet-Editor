@@ -7,12 +7,14 @@
 //! 公式与 `assets/shaders/terrain_gen.wgsl` 逐函数对应（GPU 基础地形路径），
 //! 改动任何一项都必须两边同步。
 
+use std::f32::consts::{PI, TAU};
+
 use glam::Vec3;
 use rayon::prelude::*;
 
 use crate::gen::tectonics::TectonicField;
 use crate::planet::cube::{dir_from_texel, Face};
-use crate::planet::noise::{domain_warp, fbm, ridged, Fbm, Perlin3};
+use crate::planet::noise::{domain_warp, fbm, hash01, hash3, ridged, Fbm, Perlin3};
 
 /// 默认陆地比例（大尺度分类阈值按这个分位数标定）。
 pub const DEFAULT_LAND_FRACTION: f32 = 0.42;
@@ -20,6 +22,56 @@ pub const DEFAULT_LAND_FRACTION: f32 = 0.42;
 pub const DEFAULT_MOUNTAIN_AMOUNT: f32 = 0.85;
 /// 默认大陆尺度（越大越破碎）。
 pub const DEFAULT_CONTINENT_SCALE: f32 = 1.5;
+/// 大陆形星球的默认大陆块数。
+pub const DEFAULT_CONTINENT_COUNT: u32 = 5;
+pub const MIN_CONTINENT_COUNT: u32 = 1;
+pub const MAX_CONTINENT_COUNT: u32 = 8;
+
+const GOLDEN_ANGLE: f32 = 2.399_963_2; // π · (3 − √5)
+
+/// 星球形态（大陆分布方式）。只改变大陆掩膜，不改变山脉/侵蚀/水文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanetKind {
+    /// 大陆形：N 块（1–8）彼此分开的大陆。
+    Continents,
+    /// 群岛形：高频噪声 + 岛弧脊线，海面上散布大量岛屿。
+    Archipelago,
+    /// 盘古大陆：单一超级大陆，占据大部分陆地。
+    Pangaea,
+}
+
+impl PlanetKind {
+    pub const ALL: [PlanetKind; 3] = [
+        PlanetKind::Continents,
+        PlanetKind::Archipelago,
+        PlanetKind::Pangaea,
+    ];
+
+    pub const fn to_u32(self) -> u32 {
+        match self {
+            PlanetKind::Continents => 0,
+            PlanetKind::Archipelago => 1,
+            PlanetKind::Pangaea => 2,
+        }
+    }
+
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => PlanetKind::Archipelago,
+            2 => PlanetKind::Pangaea,
+            _ => PlanetKind::Continents,
+        }
+    }
+
+    /// 界面文案键（由 ui 层去翻译，领域层不依赖 i18n）。
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            PlanetKind::Continents => "planet.kind.continents",
+            PlanetKind::Archipelago => "planet.kind.archipelago",
+            PlanetKind::Pangaea => "planet.kind.pangaea",
+        }
+    }
+}
 
 /// 高度生成参数。
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +87,10 @@ pub struct TerrainParams {
     pub mountain_amount: f32,
     /// 星球半径（米）。侵蚀坡长、河流宽度等物理量按它换算，不写死地球常数。
     pub radius_m: f32,
+    /// 星球形态：大陆形 / 群岛形 / 盘古大陆。
+    pub planet_kind: PlanetKind,
+    /// 大陆形星球的大陆块数（1–8）；其他形态忽略。
+    pub continent_count: u32,
 }
 
 impl Default for TerrainParams {
@@ -46,6 +102,8 @@ impl Default for TerrainParams {
             continent_scale: DEFAULT_CONTINENT_SCALE,
             mountain_amount: DEFAULT_MOUNTAIN_AMOUNT,
             radius_m: crate::DEFAULT_PLANET_RADIUS_M,
+            planet_kind: PlanetKind::Continents,
+            continent_count: DEFAULT_CONTINENT_COUNT,
         }
     }
 }
@@ -54,23 +112,6 @@ impl Default for TerrainParams {
 pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-/// 大陆形态噪声（未减阈值）：域扭曲 + 6 层 fBm。
-///
-/// WGSL 里 `continent_raw` 逐项对应：`fbm(warped * s, 6, 2.0, 0.5)`。
-#[inline]
-pub fn continent_raw(noise: &Perlin3, dir: Vec3, s: f32) -> f32 {
-    let warped = domain_warp(noise, dir, 1.7 * s, 0.45);
-    fbm(
-        noise,
-        warped * s,
-        Fbm {
-            octaves: 6,
-            lacunarity: 2.0,
-            gain: 0.5,
-        },
-    )
 }
 
 /// 按目标陆地比例标定大陆阈值：在 4096 个均匀方向上取分位数。
@@ -86,19 +127,120 @@ pub fn calibrate_land_threshold(params: &TerrainParams) -> f32 {
     }
     const N: usize = 4096;
     let noise = Perlin3::new(params.seed);
-    let s = params.continent_scale;
-    let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let golden = PI * (3.0 - 5.0_f32.sqrt());
     let mut vals = [0.0f32; N];
     for (i, v) in vals.iter_mut().enumerate() {
         let y = 1.0 - (i as f32 + 0.5) / N as f32 * 2.0;
         let r = (1.0 - y * y).max(0.0).sqrt();
         let theta = golden * i as f32;
         let dir = Vec3::new(r * theta.cos(), y, r * theta.sin());
-        *v = continent_raw(&noise, dir, s);
+        *v = continent_field(&noise, dir, params);
     }
     vals.sort_by(|a, b| a.total_cmp(b));
     let idx = ((1.0 - land) * (N - 1) as f32).round() as usize;
     vals[idx.min(N - 1)]
+}
+
+/// 第 `i` 块大陆（共 `n` 块）的球心方向：抖动 Fibonacci 球 + 按种子整体旋转。
+/// 与 `terrain_gen.wgsl` 的 `continent_center` 逐项对应。
+fn continent_center(i: u32, n: u32, seed: u32) -> Vec3 {
+    let nf = n.max(1) as f32;
+    let z = 1.0 - 2.0 * (i as f32 + 0.5) / nf;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    let jitter = (hash01(hash3(i as i32, 22, 0, seed)) - 0.5) * 0.8;
+    let phi = GOLDEN_ANGLE * i as f32 + jitter;
+    let p = Vec3::new(r * phi.cos(), z, r * phi.sin());
+
+    let yaw = hash01(hash3(77, 1, 0, seed)) * TAU;
+    let tilt = (hash01(hash3(77, 2, 0, seed)) - 0.5) * PI;
+    let (sy, cy) = yaw.sin_cos();
+    let p1 = Vec3::new(p.x * cy + p.z * sy, p.y, -p.x * sy + p.z * cy);
+    let (st, ct) = tilt.sin_cos();
+    Vec3::new(p1.x, p1.y * ct - p1.z * st, p1.y * st + p1.z * ct)
+}
+
+/// 用已经算好的域扭曲坐标求「大陆场」（未减阈值）：越大越像陆地内部。
+///
+/// - 大陆形：N 个高斯大陆掩膜取最大值 + 噪声扰动海岸线；
+/// - 盘古大陆：单个更大的高斯掩膜 + 更强的低频噪声扰动；
+/// - 群岛形：高频 fBm 与脊状噪声叠加，阈值切出海面上大量岛屿与岛弧。
+fn continent_field_warped(
+    noise: &Perlin3,
+    warped: Vec3,
+    dir: Vec3,
+    params: &TerrainParams,
+) -> f32 {
+    let s = params.continent_scale;
+    match params.planet_kind {
+        PlanetKind::Archipelago => {
+            let base = fbm(
+                noise,
+                warped * (2.6 * s),
+                Fbm {
+                    octaves: 5,
+                    lacunarity: 2.0,
+                    gain: 0.52,
+                },
+            );
+            let ridge = ridged(
+                noise,
+                warped * (1.7 * s) + Vec3::new(4.3, 8.1, 2.7),
+                Fbm {
+                    octaves: 4,
+                    lacunarity: 2.0,
+                    gain: 0.5,
+                },
+                2.0,
+            );
+            base * 0.68 + (ridge - 0.45) * 0.62
+        }
+        PlanetKind::Continents | PlanetKind::Pangaea => {
+            let pangaea = params.planet_kind == PlanetKind::Pangaea;
+            let n = if pangaea {
+                1
+            } else {
+                params
+                    .continent_count
+                    .clamp(MIN_CONTINENT_COUNT, MAX_CONTINENT_COUNT)
+            };
+            let freq = if pangaea { 0.85 * s } else { s };
+            let amp = if pangaea { 0.42 } else { 0.26 };
+            let r_scale = if pangaea { 1.15 } else { 1.0 };
+            let base = fbm(
+                noise,
+                warped * freq,
+                Fbm {
+                    octaves: 6,
+                    lacunarity: 2.0,
+                    gain: 0.5,
+                },
+            );
+            let r_base = 0.42 * (4.0 * PI / n as f32).sqrt() * r_scale;
+            let mut mask = 0.0f32;
+            for i in 0..n {
+                let c = continent_center(i, n, params.seed);
+                let ang = dir.dot(c).clamp(-1.0, 1.0).acos();
+                let vary = if pangaea {
+                    1.0
+                } else {
+                    0.8 + 0.4 * hash01(hash3(i as i32, 23, 0, params.seed))
+                };
+                let r = r_base * vary;
+                let t = ang / r;
+                let m = (-(t * t)).exp();
+                if m > mask {
+                    mask = m;
+                }
+            }
+            mask + amp * base
+        }
+    }
+}
+
+/// 单点大陆场（未减阈值），供阈值标定与测试使用。
+pub fn continent_field(noise: &Perlin3, dir: Vec3, params: &TerrainParams) -> f32 {
+    let warped = domain_warp(noise, dir, 1.7 * params.continent_scale, 0.45);
+    continent_field_warped(noise, warped, dir, params)
 }
 
 /// 单点基础高度（米，世界坐标：海平面 0，已含 `-sea_level`）。
@@ -111,15 +253,7 @@ pub fn height_at(
 ) -> f32 {
     let s = params.continent_scale;
     let warped = domain_warp(noise, dir, 1.7 * s, 0.45);
-    let continent = fbm(
-        noise,
-        warped * s,
-        Fbm {
-            octaves: 6,
-            lacunarity: 2.0,
-            gain: 0.5,
-        },
-    );
+    let continent = continent_field_warped(noise, warped, dir, params);
     let cc = continent - threshold;
 
     let plate = tectonics.sample(dir);
@@ -433,6 +567,135 @@ mod tests {
         assert!(
             max_high > max_low + 1500.0,
             "山脉强度没放大高差: {max_low:.0} vs {max_high:.0}"
+        );
+    }
+
+    fn kind_params(kind: PlanetKind, seed: u32) -> TerrainParams {
+        TerrainParams {
+            seed,
+            planet_kind: kind,
+            ..Default::default()
+        }
+    }
+
+    /// 沿每一行统计海陆切换次数：海岸线越破碎值越高。
+    fn coastline_crossings(faces: &[Vec<f32>], res: u32) -> usize {
+        let r = res as usize;
+        let mut n = 0;
+        for face in faces {
+            for y in 0..r {
+                for x in 0..r - 1 {
+                    let a = face[y * r + x] > 0.0;
+                    let b = face[y * r + x + 1] > 0.0;
+                    if a != b {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn all_planet_kinds_hit_land_fraction_and_differ() {
+        let expected = DEFAULT_LAND_FRACTION;
+        let mut maps = Vec::new();
+        for kind in PlanetKind::ALL {
+            let p = kind_params(kind, 2026);
+            let faces = generate_faces(64, &p);
+            let ratio = land_ratio(&faces);
+            println!("{kind:?}: 陆地比例 {ratio:.3}");
+            assert!(
+                (ratio - expected).abs() < 0.09,
+                "{kind:?} 陆地比例偏离目标 {expected}: {ratio}"
+            );
+            maps.push((kind, faces));
+        }
+        // 三种形态的陆地/海洋分布必须明显不同。
+        for i in 0..maps.len() {
+            for j in i + 1..maps.len() {
+                let (ka, fa) = &maps[i];
+                let (_, fb) = &maps[j];
+                let diff = fa
+                    .iter()
+                    .flatten()
+                    .zip(fb.iter().flatten())
+                    .filter(|(a, b)| (**a > 0.0) != (**b > 0.0))
+                    .count();
+                let total: usize = fa.iter().map(Vec::len).sum();
+                println!("{ka:?} vs {:?}: 海陆分类差异 {:.1}%", maps[j].0, diff as f32 / total as f32 * 100.0);
+                assert!(
+                    diff as f32 / total as f32 > 0.12,
+                    "{ka:?} 与 {:?} 形态过于相似: {diff}/{total}",
+                    maps[j].0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn continent_count_changes_the_map_and_all_centers_are_land() {
+        let one = generate_faces(
+            64,
+            &TerrainParams {
+                continent_count: 1,
+                ..Default::default()
+            },
+        );
+        let eight = generate_faces(
+            64,
+            &TerrainParams {
+                continent_count: 8,
+                ..Default::default()
+            },
+        );
+        let diff = one
+            .iter()
+            .flatten()
+            .zip(eight.iter().flatten())
+            .filter(|(a, b)| (**a > 0.0) != (**b > 0.0))
+            .count();
+        let total: usize = one.iter().map(Vec::len).sum();
+        println!("1 块 vs 8 块海陆差异 {:.1}%", diff as f32 / total as f32 * 100.0);
+        assert!(diff as f32 / total as f32 > 0.08, "大陆块数没改变地图: {diff}/{total}");
+
+        // 每块大陆的球心方向必须落在陆地上（高斯掩膜中心）。
+        let noise = Perlin3::new(2026);
+        for n in 1..=8u32 {
+            let p = TerrainParams {
+                continent_count: n,
+                ..Default::default()
+            };
+            let threshold = calibrate_land_threshold(&p);
+            for i in 0..n {
+                let dir = continent_center(i, n, p.seed);
+                let f = continent_field(&noise, dir, &p);
+                assert!(
+                    f > threshold + 0.15,
+                    "n={n} i={i} 大陆中心不在陆地上: field={f} threshold={threshold}"
+                );
+                let h = height_at(
+                    &noise,
+                    &TectonicField::new(p.seed),
+                    threshold,
+                    dir,
+                    &p,
+                );
+                assert!(h > 0.0, "n={n} i={i} 大陆中心高度应高于海平面: {h} m");
+            }
+        }
+    }
+
+    #[test]
+    fn archipelago_is_more_fragmented_than_continents() {
+        let cont = generate_faces(96, &kind_params(PlanetKind::Continents, 2026));
+        let arch = generate_faces(96, &kind_params(PlanetKind::Archipelago, 2026));
+        let c_cont = coastline_crossings(&cont, 96);
+        let c_arch = coastline_crossings(&arch, 96);
+        println!("海岸线切换：大陆形 {c_cont}，群岛形 {c_arch}");
+        assert!(
+            c_arch > c_cont * 2,
+            "群岛形应比大陆形破碎得多: 大陆 {c_cont} vs 群岛 {c_arch}"
         );
     }
 

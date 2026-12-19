@@ -557,6 +557,7 @@ tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变�
 - [x] 河流光栅化（按流量设宽度，U 形下切）；河网矢量导出彩色图时同步烧入（1–2 张限制不变）
 - [x] `climate.rs`：纬度温度 + 海拔递减 + 雨影效应 → 生物群系
 - [x] `gen/pipeline.rs`：基础合成 → 侵蚀 → 水文/河网 → 河流下切 → 气候 → 显示分辨率；§4.3 核心分辨率封顶 2048²/面，更高显示分辨率双线性升采样 + 3D 高频细节
+- [x] 星球形态生成选项：大陆形（1–8 块）、群岛形、盘古大陆（`PlanetKind`，CPU 与 WGSL 同步；界面下拉框 + 大陆块数滑块）
 - [x] 接入 `Session::regenerate`：默认 GPU 只做基础合成（`terrain_gen.wgsl` 与 `terrain.rs`/`tectonics.rs` 逐函数同步，含板块场与分位数阈值），其余过程 CPU；可关闭 GPU 全走 CPU（结果一致）
 - [x] 参数面板：海陆比、山脉强度滑块；`terrain_params()` 传 `land_fraction/mountain_amount/radius_m`
 - **验收**：一键生成一个"看起来像真的"的星球，山脉成带、河流汇入海
