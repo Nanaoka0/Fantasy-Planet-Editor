@@ -167,7 +167,6 @@ impl Session {
 
         let mut camera = OrbitCamera::default();
         camera.planet_radius = editor.planet_radius_m;
-        camera.height = 0.0;
         camera.distance = editor.planet_radius_m * 2.2;
         camera.viewport_h = height as f32;
 
@@ -563,7 +562,7 @@ impl Session {
         let screen_h = self.config.height.max(1) as f32;
         let depth = (self.camera.eye() - point).length().max(1.0);
         // 视锥在该深度上的世界高度 = 2 * d * tan(fov/2)
-        let world_per_px = 2.0 * depth * (self.camera.fov_y * 0.5).tan() / screen_h;
+        let world_per_px = 2.0 * depth * (self.camera.fov_y() * 0.5).tan() / screen_h;
         let half_width_px = 1.3;
         (world_per_px * half_width_px / editor.planet_radius_m.max(1.0)).clamp(1e-7, 0.05)
     }
@@ -572,7 +571,6 @@ impl Session {
     pub fn reset_camera(&mut self, editor: &Editor) {
         self.camera = OrbitCamera::default();
         self.camera.planet_radius = editor.planet_radius_m;
-        self.camera.height = 0.0;
         self.camera.distance = editor.planet_radius_m * 2.2;
     }
 
@@ -607,17 +605,17 @@ impl Session {
             self.camera.set_pitch_deg(editor.view_pitch_deg);
             self.camera.set_yaw_deg(editor.view_yaw_deg);
             self.camera.set_bearing_deg(editor.view_bearing_deg);
-            // 目标高度和相机距离是两个独立的数，先后顺序无所谓。
-            self.camera.set_height_m(editor.view_height_km * 1000.0);
+            // 目标点永远在球面上：相机距离既定位置也定海拔；焦距只改投影。
             self.camera.set_distance_m(editor.view_distance_km * 1000.0);
+            self.camera.set_focal_mm(editor.view_focal_mm);
         }
         editor.view_lon_deg = (self.camera.lon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
         editor.view_lat_deg = self.camera.lat.to_degrees();
         editor.view_pitch_deg = self.camera.pitch.to_degrees();
         editor.view_yaw_deg = self.camera.yaw.to_degrees();
         editor.view_bearing_deg = self.camera.bearing.to_degrees();
-        editor.view_height_km = self.camera.height / 1000.0;
         editor.view_distance_km = self.camera.distance / 1000.0;
+        editor.view_focal_mm = self.camera.focal_mm;
     }
 
     /// 把导出任务丢到后台线程。
@@ -767,7 +765,7 @@ impl Session {
             self.camera.reset_north();
         }
 
-        // 自动化截图：`FPE_VIEW="经度,纬度,俯仰,高度(R)"` 只在启动后套用一次。
+        // 自动化截图：`FPE_VIEW="经度,纬度,俯仰,相机离球心(R)"` 只在启动后套用一次。
         #[cfg(debug_assertions)]
         {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -781,6 +779,9 @@ impl Session {
                 }
                 if let Some(roll) = demo_roll() {
                     self.camera.set_bearing_deg(roll);
+                }
+                if let Some(focal) = demo_focal() {
+                    self.camera.set_focal_mm(focal);
                 }
                 if let Some(tool) = demo_tool() {
                     editor.tool = tool;
@@ -1135,10 +1136,10 @@ fn demo_drag() -> Option<(f32, f32)> {
     })
 }
 
-/// `FPE_VIEW="经度,纬度,俯仰,高度(R)"`：启动后套用一次视角，用于自动化截图。
+/// `FPE_VIEW="经度,纬度,俯仰,相机离球心(R)"`：启动后套用一次视角，用于自动化截图。
 ///
-/// 第 3 个数是镜头自身的俯仰（度），第 4 个数是相机离球心的高度（星球半径倍数，
-/// `set_zoom`），所以 `1.6` = 相机在 1.6 R 处。
+/// 第 3 个数是镜头自身的俯仰（度），第 4 个数是相机离球心的距离（星球半径倍数，
+/// `set_zoom` 把目标点固定在球面上并反推 `distance`），所以 `1.6` = 相机在 1.6 R 处。
 #[cfg(debug_assertions)]
 fn demo_view() -> Option<(f32, f32, f32, f32)> {
     use std::sync::OnceLock;
@@ -1159,7 +1160,15 @@ fn demo_roll() -> Option<f32> {
     *ROLL.get_or_init(|| std::env::var("FPE_ROLL").ok()?.trim().parse().ok())
 }
 
-/// `FPE_MIDDLE="dx,dy"`：启动后套用一次中键拖动（上下俯仰、左右滚转）。
+/// `FPE_FOCAL="毫米"`：启动后套用一次等效全画幅焦距，用于复验视角缩放。
+#[cfg(debug_assertions)]
+fn demo_focal() -> Option<f32> {
+    use std::sync::OnceLock;
+    static FOCAL: OnceLock<Option<f32>> = OnceLock::new();
+    *FOCAL.get_or_init(|| std::env::var("FPE_FOCAL").ok()?.trim().parse().ok())
+}
+
+/// `FPE_MIDDLE="dx,dy"`：启动后套用一次中键拖动（上下俯仰、左右摆头）。
 #[cfg(debug_assertions)]
 fn demo_middle() -> Option<(f32, f32)> {
     use std::sync::OnceLock;

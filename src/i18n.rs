@@ -105,10 +105,10 @@ mod tests {
             "view.yaw",
             "view.yaw_hint",
             "view.roll",
-            "view.height",
-            "view.height_hint",
             "view.distance",
             "view.distance_hint",
+            "view.focal",
+            "view.focal_hint",
             "status.ready",
         ] {
             assert!(lang.has(key), "缺少必需键: {key}");

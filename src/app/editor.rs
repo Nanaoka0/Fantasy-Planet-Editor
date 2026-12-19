@@ -58,10 +58,10 @@ pub struct Editor {
     pub view_yaw_deg: f32,
     /// 滚转：绕视线轴的方位，0 = 正北朝上。
     pub view_bearing_deg: f32,
-    /// **目标点**离球面的高度（公里），0 = 球面；与海平面无关。
-    pub view_height_km: f32,
-    /// **相机**到目标点的距离（公里），可直接填；与目标高度互相独立。
+    /// **相机**到球面目标点的直线距离（公里），可直接填；也是相机离球面的高度。
     pub view_distance_km: f32,
+    /// 等效全画幅焦距（毫米）：越大视场越窄（长焦），只改投影、不动相机。
+    pub view_focal_mm: f32,
     /// 界面上的视角滑块被改过，需要写回相机（每帧开头 / 结尾各消费一次）。
     pub view_dirty: bool,
     /// 请求重新生成地形（每帧开头消费）。
@@ -110,8 +110,8 @@ impl Default for Editor {
             view_yaw_deg: 0.0,
             view_bearing_deg: 0.0,
             // 目标点在球面，相机在 2.2 R 外 ⇒ 相机在 3.2 R 处垂直俯视。
-            view_height_km: 0.0,
             view_distance_km: DEFAULT_PLANET_RADIUS_M * 2.2 / 1000.0,
+            view_focal_mm: crate::render::camera::DEFAULT_FOCAL_MM,
             view_dirty: false,
             regenerate: false,
             reset_view: false,
@@ -157,15 +157,14 @@ mod tests {
         let e = Editor::default();
         let mut c = crate::render::camera::OrbitCamera::default();
         c.planet_radius = DEFAULT_PLANET_RADIUS_M;
-        c.height = 0.0;
         c.distance = DEFAULT_PLANET_RADIUS_M * 2.2;
         assert!((e.view_lon_deg - c.lon.to_degrees()).abs() < 0.1);
         assert!((e.view_lat_deg - c.lat.to_degrees()).abs() < 0.1);
         assert!((e.view_pitch_deg - c.pitch.to_degrees()).abs() < 0.1);
         assert!((e.view_yaw_deg - c.yaw.to_degrees()).abs() < 0.1);
         assert!((e.view_bearing_deg - c.bearing.to_degrees()).abs() < 0.1);
-        assert!((e.view_height_km - c.height / 1000.0).abs() < 0.1);
         assert!((e.view_distance_km - c.distance / 1000.0).abs() < 0.1 + 1e-6);
+        assert!((e.view_focal_mm - c.focal_mm).abs() < 1e-4);
     }
 
     #[test]

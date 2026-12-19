@@ -264,24 +264,7 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         view_changed |= ui
             .add(egui::Slider::new(&mut editor.view_bearing_deg, -180.0..=180.0).suffix("°"))
             .changed();
-        ui.label(lang.t("view.height"));
-        // 目标点离球面的高度（公里）；拖动步长随数值变化：低空精细、高空粗糙。
-        let max_km = editor.planet_radius_m * 29.0 / 1000.0;
-        let km = editor.view_height_km;
-        let speed = (km * 0.01).clamp(0.05, 500.0);
-        view_changed |= ui
-            .add_sized(
-                [ui.available_width(), 20.0],
-                egui::DragValue::new(&mut editor.view_height_km)
-                    .speed(speed)
-                    .range(0.0..=max_km)
-                    .max_decimals(1)
-                    .suffix(" km"),
-            )
-            .on_hover_text(lang.t("view.height_hint"))
-            .changed();
-        // 距离和高度是两个独立的数：高度是目标点离球面有多高（0 = 球面），
-        // 距离是相机到目标点有多远。相机始终在目标点正上方，互不覆盖。
+        // 相机到球面目标点的直线距离（公里）；目标点永远在球面上，所以这也是相机海拔。
         ui.label(lang.t("view.distance"));
         let max_dist_km = editor.planet_radius_m * 30.0 / 1000.0;
         let dkm = editor.view_distance_km;
@@ -296,6 +279,16 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                     .suffix(" km"),
             )
             .on_hover_text(lang.t("view.distance_hint"))
+            .changed();
+        // 焦距只改视场（投影），不动相机位置，也不改变上面的相机距离。
+        ui.label(lang.t("view.focal"));
+        view_changed |= ui
+            .add(
+                egui::Slider::new(&mut editor.view_focal_mm, 10.0..=400.0)
+                    .logarithmic(true)
+                    .suffix(" mm"),
+            )
+            .on_hover_text(lang.t("view.focal_hint"))
             .changed();
         if view_changed {
             editor.view_dirty = true;

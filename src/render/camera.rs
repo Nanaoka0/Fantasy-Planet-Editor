@@ -1,23 +1,22 @@
-//! 自由相机：目标点悬在球面上方，相机在目标点正上方，朝向完全独立。
+//! 自由相机：目标点永远在球面上，相机在目标点正上方，朝向与焦距独立。
 //!
 //! # 模型
 //!
 //! - `lon` / `lat`：目标点的经纬度。不夹紧，可以一路拖过南北极；
-//! - `height`：**目标点**离球面的高度（米）。0 = 球面本身（半径 R），
-//!   与海平面无关——改海平面不会动这个参照点；
-//! - `distance`：**相机**到目标点的直线距离（米）；
+//! - 目标点**永远在球面上**：`T = n · R`（与海平面无关）；
+//! - `distance`：**相机**到目标点的直线距离（米），也是相机离球面的高度；
 //! - 相机就在目标点的正上方（沿目标点法线）`distance` 米处：
 //!
 //!   ```text
-//!   T   = n · (R + height)          // 目标点（可以悬空）
-//!   eye = T + n · distance          // 相机，正上方
+//!   T   = n · R                    // 目标点（始终在球面上）
+//!   eye = n · (R + distance)       // 相机，正上方
 //!   ```
-//!
-//!   因此相机海拔 = `height + distance`，但面板上的两个数字是**分开设置**的。
 //! - `pitch`：相机**自身**的俯仰（绕右轴）。0 = 垂直向下看目标点，正 = 抬头；
 //! - `yaw`：相机**自身**的左右摆头（绕上轴）。0 = 正北朝上时的正前方，
 //!   正 = 向右看；
-//! - `bearing`：相机**自身**的滚转（绕视线轴）。0 = 正北朝上，不限制角度。
+//! - `bearing`：相机**自身**的滚转（绕视线轴）。0 = 正北朝上，不限制角度；
+//! - `focal_mm`：等效全画幅焦距（毫米）。只改垂直视场角（投影），
+//!   不动相机位置，也不改变 `distance`——长焦放大远处，广角收得更宽。
 //!
 //! 中键拖动只改 `pitch` / `yaw`：相机原地转头，位置一动不动，目标点因此会
 //! 上下左右移出画面（这正是「旋转相机本身」）。右键拖动才是转球体（改经纬度），
@@ -34,8 +33,14 @@ use glam::{Mat4, Quat, Vec3};
 const MIN_DISTANCE_FACTOR: f32 = 0.005;
 /// 相机到目标点的最远距离 = 30 个星球半径。
 const MAX_DISTANCE_FACTOR: f32 = 30.0;
-/// 目标点离球面的最高高度 = 30 个星球半径（基本不限制，只防溢出）。
-const MAX_HEIGHT_FACTOR: f32 = 30.0;
+/// 等效全画幅（36×24 mm）的传感器半高（毫米）：`fov_y = 2·atan(12 / 焦距)`。
+const SENSOR_HALF_HEIGHT_MM: f32 = 12.0;
+/// 焦距下限 = 10 mm（垂直视场约 100°，超广角）。
+const MIN_FOCAL_MM: f32 = 10.0;
+/// 焦距上限 = 400 mm（垂直视场约 3.4°，长焦）。
+const MAX_FOCAL_MM: f32 = 400.0;
+/// 默认焦距 29 mm ≈ 垂直视场 45°（与旧版的固定视场一致）。
+pub const DEFAULT_FOCAL_MM: f32 = 29.0;
 /// 整机离球心的最近距离（滚轮缩放的夹紧值）= 1.005 R。
 const MIN_ZOOM: f32 = 1.005;
 /// 整机离球心的最远距离 = 30 R。
@@ -56,10 +61,10 @@ const WHEEL_SENS: f32 = 0.25;
 /// 镜头俯仰 / 摆头 / 滚转的拖动灵敏度：0.005 rad ≈ 0.29°/px。
 const LOOK_SENS: f32 = 0.005;
 
-/// 自由相机：目标点 + 相机距离 + 三个独立的镜头角度。
+/// 自由相机：球面目标点 + 相机距离 + 焦距 + 三个独立的镜头角度。
 ///
 /// 位置和朝向是分开的：中键只转镜头（`pitch` / `yaw`），相机坐标不变；
-/// 目标高度和相机距离是两个独立的数，面板上分别可填。
+/// 目标点永远在球面上，`distance` 既是相机到目标点的直线距离，也是相机海拔。
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
     /// 目标点的经度（弧度）。0 在 +X，+90° 在 +Z。
@@ -73,13 +78,11 @@ pub struct OrbitCamera {
     pub yaw: f32,
     /// 镜头自身的滚转：绕视线轴的旋转（0 = 正北朝上）。不限制，可以歪头。
     pub bearing: f32,
-    /// **目标点**离球面的高度（米）。0 = 球面（半径 R），与海平面无关。
-    pub height: f32,
-    /// **相机**到目标点的直线距离（米）。与目标高度互相独立。
+    /// **相机**到目标点的直线距离（米）；目标点永远在球面上。
     pub distance: f32,
-    /// 垂直视场角（弧度）。
-    pub fov_y: f32,
-    /// 星球半径，用于换算高度范围与近裁面。
+    /// 等效全画幅焦距（毫米）：越大视场越窄（长焦），只影响投影、不动相机。
+    pub focal_mm: f32,
+    /// 星球半径，用于换算距离范围与近裁面。
     pub planet_radius: f32,
     /// 视口高度（物理像素）。拖动灵敏度按它换算成「地面跟着手走」的速度。
     pub viewport_h: f32,
@@ -102,9 +105,8 @@ impl Default for OrbitCamera {
             yaw: 0.0,
             bearing: 0.0,
             // 目标点在球面上，相机在 2.2 R 外 ⇒ 相机在 3.2 R 处垂直俯视。
-            height: 0.0,
             distance: 2.2,
-            fov_y: 45.0_f32.to_radians(),
+            focal_mm: DEFAULT_FOCAL_MM,
             planet_radius: 1.0,
             viewport_h: DEFAULT_VIEWPORT_H,
             up_ref: geographic_north(lon, lat),
@@ -121,30 +123,28 @@ fn geographic_north(lon: f32, lat: f32) -> Vec3 {
 }
 
 impl OrbitCamera {
-    /// 以星球半径为单位重新计算世界距离（目标高度和相机距离一起按比例缩放）。
+    /// 以星球半径为单位重新计算世界距离（相机距离按比例缩放）。
     pub fn set_radius(&mut self, radius_m: f32) {
         // 半径没变时不做任何事，避免每帧乘除带来的浮点漂移
         if (radius_m - self.planet_radius).abs() <= 1e-3 {
             return;
         }
-        let hr = self.height / self.planet_radius.max(1e-6);
         let dr = self.distance / self.planet_radius.max(1e-6);
         self.planet_radius = radius_m;
-        self.height = hr * radius_m;
         self.distance = dr * radius_m;
         self.clamp_position();
     }
 
-    /// 目标点的球面方向（单位向量，不含高度）。
+    /// 目标点的球面方向（单位向量）。
     pub fn target(&self) -> Vec3 {
         let (sp, cp) = self.lat.sin_cos();
         let (sl, cl) = self.lon.sin_cos();
         Vec3::new(cp * cl, sp, cp * sl)
     }
 
-    /// 目标点在空间里的位置：球面方向 ×（R + 高度）。可以悬空。
+    /// 目标点在空间里的位置：永远在球面上（球面方向 × R）。
     pub fn focus_point(&self) -> Vec3 {
-        self.target() * (self.planet_radius + self.height)
+        self.target() * self.planet_radius
     }
 
     /// 目标点处的「北」参考方向：`up_ref` 在切平面里的投影。
@@ -171,21 +171,32 @@ impl OrbitCamera {
         self.target().cross(self.tangent_up()).normalize_or_zero()
     }
 
-    /// 把高度 / 距离夹回合法区间：高度 `[0, 30R]`，距离 `[0.5% R, 30R]`。
-    /// 两者互不影响——高度不会顶高距离，距离也不会顶高高度。
+    /// 把相机距离夹回合法区间：`[0.5% R, 30R]`。
     fn clamp_position(&mut self) {
         let r = self.planet_radius.max(1.0);
-        self.height = self.height.clamp(0.0, r * MAX_HEIGHT_FACTOR);
         self.distance = self
             .distance
             .clamp(r * MIN_DISTANCE_FACTOR, r * MAX_DISTANCE_FACTOR);
     }
 
-    /// 相机世界坐标：目标点正上方 `distance` 处。
+    /// 相机世界坐标：球面目标点正上方 `distance` 处。
     ///
-    /// 俯仰 / 摆头 / 滚转**不**参与位置计算——它们只是镜头自己的旋转。
+    /// 俯仰 / 摆头 / 滚转 / 焦距**不**参与位置计算——它们只是镜头自己的旋转与投影。
     pub fn eye(&self) -> Vec3 {
-        self.target() * (self.planet_radius + self.height + self.distance)
+        self.target() * (self.planet_radius + self.distance)
+    }
+
+    /// 垂直视场角（弧度）：由等效全画幅焦距换算，`2·atan(12 / 焦距)`。
+    pub fn fov_y(&self) -> f32 {
+        let f = self.focal_mm.clamp(MIN_FOCAL_MM, MAX_FOCAL_MM);
+        2.0 * (SENSOR_HALF_HEIGHT_MM / f).atan()
+    }
+
+    /// 直接设置等效全画幅焦距（毫米），夹在 `[10, 400]`。
+    ///
+    /// 只改视场角（投影），不动相机位置、距离和朝向。
+    pub fn set_focal_mm(&mut self, focal_mm: f32) {
+        self.focal_mm = focal_mm.clamp(MIN_FOCAL_MM, MAX_FOCAL_MM);
     }
 
     /// 没有叠加镜头俯仰/摆头/滚转时的基：垂直向下看目标点，屏幕上方是正北。
@@ -251,9 +262,9 @@ impl OrbitCamera {
         view::look_to_mat4(eye, self.forward(), self.up())
     }
 
-    /// 相机离星球表面（球面）的高度（米）= 目标高度 + 相机距离。
+    /// 相机离球面的高度（米）。目标点永远在球面上，所以正好等于相机距离。
     ///
-    /// 按位置反算而不是直接相加：这样单测能真正验证相机在球外。
+    /// 按位置反算而不是直接读 `distance`：这样单测能真正验证相机在球外。
     pub fn altitude(&self) -> f32 {
         (self.eye().length() - self.planet_radius).max(0.0)
     }
@@ -267,7 +278,7 @@ impl OrbitCamera {
         let near = (self.altitude() * 0.05).max(r * 1e-4);
         // 远裁面要够到星球背面：相机到最远地表的距离最多 `|eye| + R`。
         let far = self.eye().length() + r;
-        directx::perspective(self.fov_y, aspect.max(0.1), near, far)
+        directx::perspective(self.fov_y(), aspect.max(0.1), near, far)
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
@@ -279,15 +290,13 @@ impl OrbitCamera {
         self.eye().length() / self.planet_radius.max(1e-6)
     }
 
-    /// 设为「几个星球半径」的相机离球心距离。
+    /// 设为「几个星球半径」的相机离球心距离（自动化截图 / 缩放用）。
     ///
-    /// 目标高度保持不变，只反推需要的相机距离；高度已经顶到目标值时，
-    /// 距离停在最小值（相机在目标点正上方贴着它）。
+    /// 目标点永远在球面上，所以直接反推 `distance = (f − 1)·R` 并夹紧。
     pub fn set_zoom(&mut self, factor: f32) {
         let f = factor.clamp(MIN_ZOOM, MAX_ZOOM);
         let r = self.planet_radius.max(1e-6);
-        let wanted_altitude = (f - 1.0) * r;
-        self.distance = wanted_altitude - self.height;
+        self.distance = (f - 1.0) * r;
         self.clamp_position();
     }
 
@@ -337,17 +346,9 @@ impl OrbitCamera {
         self.bearing = wrap_pi(bearing_deg.to_radians());
     }
 
-    /// 直接设置**目标点**离球面的高度（米）。0 = 球面。
+    /// 直接设置**相机**到目标点的距离（米）。目标点永远在球面上。
     ///
-    /// 相机距离不受影响；相机海拔会跟着一起变（相机始终在目标点正上方）。
-    pub fn set_height_m(&mut self, height_m: f32) {
-        self.height = height_m.max(0.0);
-        self.clamp_position();
-    }
-
-    /// 直接设置**相机**到目标点的距离（米）。
-    ///
-    /// 目标高度不受影响；距离被夹到 `[0.5% R, 30 R]`。
+    /// 距离被夹到 `[0.5% R, 30 R]`。
     pub fn set_distance_m(&mut self, distance_m: f32) {
         self.distance = distance_m.max(0.0);
         self.clamp_position();
@@ -369,7 +370,7 @@ impl OrbitCamera {
     pub fn drag_sens(&self) -> f32 {
         let r = self.planet_radius.max(1e-6);
         let h = self.viewport_h.max(1.0);
-        let world_per_px = 2.0 * self.distance * (self.fov_y * 0.5).tan() / h;
+        let world_per_px = 2.0 * self.distance * (self.fov_y() * 0.5).tan() / h;
         (world_per_px / r).clamp(1e-6, MAX_DRAG_SENS)
     }
 
@@ -448,7 +449,7 @@ impl OrbitCamera {
 
     /// 滚轮缩放。`delta` 为正表示放大（拉近）。
     ///
-    /// 只改「相机到目标点的距离」，目标点高度保持不变。
+    /// 只改「相机到目标点的距离」，目标点始终留在球面上。
     pub fn zoom(&mut self, delta: f32) {
         let factor = (-delta * WHEEL_SENS).exp();
         self.distance *= factor;
@@ -498,7 +499,7 @@ impl OrbitCamera {
     }
 
     /// 回正：镜头俯仰、摆头、滚转全部归零（垂直俯视、正北朝上），
-    /// 位置、目标高度与相机距离保持不变。
+    /// 位置、相机距离与焦距保持不变。
     pub fn reset_north(&mut self) {
         self.pitch = 0.0;
         self.yaw = 0.0;
@@ -574,7 +575,6 @@ mod tests {
     fn earth() -> OrbitCamera {
         let mut c = camera(0.2, 0.5);
         c.planet_radius = 6_371_000.0;
-        c.height = 0.0;
         c.distance = c.planet_radius * 2.2;
         c.viewport_h = 900.0;
         c
@@ -590,8 +590,9 @@ mod tests {
     fn eye_is_outside_planet() {
         let c = earth();
         assert!(c.eye().length() > c.planet_radius);
-        assert!((c.altitude() - (c.height + c.distance)).abs() < 1.0);
-        assert!((c.eye().length() - (c.planet_radius + c.height + c.distance)).abs() < 1.0);
+        assert!((c.altitude() - c.distance).abs() < 1.0);
+        assert!((c.eye().length() - (c.planet_radius + c.distance)).abs() < 1.0);
+        assert!((c.focus_point().length() - c.planet_radius).abs() < 1.0);
     }
 
     #[test]
@@ -611,7 +612,7 @@ mod tests {
             c.zoom(-1.0);
         }
         assert!(c.distance <= c.planet_radius * MAX_DISTANCE_FACTOR + 1.0);
-        assert!(c.height == 0.0);
+        assert!((c.focus_point().length() - c.planet_radius).abs() < 1.0);
     }
 
     #[test]
@@ -679,73 +680,149 @@ mod tests {
         assert!(c.eye().length() > c.planet_radius, "俯仰拉满后相机钻进了星球");
     }
 
-    /// 「高度」是目标点离球面的高度：设多少、目标点就悬在多少，
-    /// 相机距离与它互不影响。
+    /// 目标点永远在球面上：设距离、缩放、朝光标拉近之后，焦点都贴着半径 R。
     #[test]
-    fn height_can_be_set_directly() {
+    fn target_always_stays_on_the_sphere() {
         let mut c = earth();
-        c.set_distance_m(800_000.0);
         let r = c.planet_radius;
-        for h_m in [0.0f32, 40_000.0, 100_000.0, 500_000.0, 5_000_000.0] {
-            c.set_height_m(h_m);
+        let on_sphere = |c: &OrbitCamera, tag: &str| {
             assert!(
-                (c.height - h_m).abs() < h_m * 1e-6 + 1e-3,
-                "设定 {h_m} m，实际 {} m",
-                c.height
-            );
-            // 目标点悬在 R + h 处。
-            assert!(
-                ((c.focus_point().length() - r) - h_m).abs() < h_m * 1e-4 + 1.0,
-                "目标点高度不对：{}",
+                (c.focus_point().length() - r).abs() < 1.0,
+                "{tag} 后目标点不在球面：|focus| - R = {}",
                 c.focus_point().length() - r
             );
-            // 相机在目标点正上方 distance 处。
-            assert!(
-                ((c.eye() - c.focus_point()).length() - c.distance).abs() < 10.0,
-                "相机到目标点的距离不是 {}",
-                c.distance
-            );
-            // 两个数字互不影响。
-            assert!((c.distance - 800_000.0).abs() < 1.0);
-            assert!(c.eye().length() > r);
-        }
-        // 相机海拔 = 目标高度 + 距离。
-        c.set_height_m(100_000.0);
+        };
+
+        on_sphere(&c, "初始");
         c.set_distance_m(800_000.0);
-        assert!((c.altitude() - 900_000.0).abs() < 10.0);
+        on_sphere(&c, "设距离");
+        for _ in 0..10 {
+            c.zoom(1.0);
+            on_sphere(&c, "滚轮放大");
+        }
+        for _ in 0..10 {
+            c.zoom(-1.0);
+            on_sphere(&c, "滚轮缩小");
+        }
+        c.set_zoom(1.6);
+        on_sphere(&c, "set_zoom");
+        let cursor = Vec3::new(0.4, 0.3, 0.8660254).normalize();
+        c.zoom_toward(1.0, Some(cursor));
+        on_sphere(&c, "朝光标缩放");
+        c.orbit(120.0, 80.0);
+        on_sphere(&c, "右键旋转");
+        c.set_lonlat_deg(-135.0, 75.0);
+        on_sphere(&c, "设经纬度");
     }
 
-    /// 高度和距离是两个独立的选项：一个悬空目标点，一个相机远近。
+    /// 相机距离既可单独设，也正是相机到球面目标点的直线距离与海拔。
     #[test]
-    fn height_and_distance_are_two_options() {
+    fn distance_can_be_set_directly() {
         let mut c = earth();
         let r = c.planet_radius;
 
-        c.set_height_m(318_000.0);
         c.set_distance_m(800_000.0);
-        assert!((c.height - 318_000.0).abs() < 1.0);
         assert!((c.distance - 800_000.0).abs() < 1.0);
-        // 目标点：球面方向 ×（R + 318 km）。
-        assert!((c.focus_point().length() - (r + 318_000.0)).abs() < 1.0);
-        // 相机到目标点正好 800 km。
+        assert!((c.focus_point().length() - r).abs() < 1.0);
         assert!(
             ((c.eye() - c.focus_point()).length() - 800_000.0).abs() < 10.0,
             "相机到目标点的距离不是 800 km：{}",
             (c.eye() - c.focus_point()).length()
         );
-        // 相机海拔 = 318 + 800 = 1118 km。
-        assert!((c.altitude() - 1_118_000.0).abs() < 10.0);
+        assert!((c.altitude() - 800_000.0).abs() < 10.0);
 
-        // 改距离不动高度，改高度不动距离。
-        c.set_distance_m(1_500_000.0);
-        assert!((c.height - 318_000.0).abs() < 1.0);
-        c.set_height_m(0.0);
-        assert!((c.distance - 1_500_000.0).abs() < 1.0);
-
-        // 距离有下限：不会把相机塞进目标点里。
+        // 距离有下限：不会把相机塞进球面里。
         c.set_distance_m(1.0);
         assert!((c.distance - r * MIN_DISTANCE_FACTOR).abs() < 1.0);
         assert!(c.eye().length() > r);
+
+        // 太远时夹到 30 R。
+        c.set_distance_m(r * 100.0);
+        assert!((c.distance - r * MAX_DISTANCE_FACTOR).abs() < 1.0);
+    }
+
+    /// 焦距决定垂直视场角（等效全画幅 24 mm 传感器高），并夹在 [10, 400] mm。
+    #[test]
+    fn focal_length_sets_the_field_of_view() {
+        let mut c = earth();
+        assert!((c.focal_mm - DEFAULT_FOCAL_MM).abs() < 1e-6);
+        // 默认 29 mm ≈ 45°。
+        assert!((c.fov_y().to_degrees() - 45.0).abs() < 0.05, "默认视场不是约 45°：{}", c.fov_y().to_degrees());
+
+        for mm in [10.0f32, 16.0, 24.0, 29.0, 50.0, 85.0, 135.0, 200.0, 400.0] {
+            c.set_focal_mm(mm);
+            let want = 2.0 * (12.0f32 / mm).atan();
+            assert!(
+                (c.fov_y() - want).abs() < 1e-4,
+                "{mm} mm 的垂直视场不对：{} vs {}",
+                c.fov_y().to_degrees(),
+                want.to_degrees()
+            );
+        }
+
+        c.set_focal_mm(1.0);
+        assert!((c.focal_mm - MIN_FOCAL_MM).abs() < 1e-6);
+        c.set_focal_mm(10_000.0);
+        assert!((c.focal_mm - MAX_FOCAL_MM).abs() < 1e-6);
+    }
+
+    /// 改焦距只改镜头（视场 / 投影），不动相机位置、距离和朝向。
+    #[test]
+    fn focal_length_does_not_move_the_camera() {
+        let mut c = earth();
+        c.set_yaw_deg(35.0);
+        let eye = c.eye();
+        let focus = c.focus_point();
+        let forward = c.forward();
+        let up = c.up();
+        let distance = c.distance;
+
+        c.set_focal_mm(135.0);
+        assert!((c.eye() - eye).length() < 1e-3, "改焦距移动了相机");
+        assert!((c.focus_point() - focus).length() < 1e-3);
+        assert_eq!(c.distance, distance);
+        assert_eq!(c.forward(), forward);
+        assert_eq!(c.up(), up);
+
+        // 投影矩阵确实变了，而且仍然有限。
+        let wide = earth().proj(16.0 / 9.0);
+        let tele = c.proj(16.0 / 9.0);
+        assert!(
+            wide.to_cols_array() != tele.to_cols_array(),
+            "改焦距后投影矩阵没变，视场没有生效"
+        );
+        assert!(tele.to_cols_array().iter().all(|v| v.is_finite()));
+    }
+
+    /// 长焦把画面放大（同样的地面点分得更开），广角收进来，目标点始终居中。
+    #[test]
+    fn longer_focal_enlarges_the_view() {
+        let mut c = earth();
+        let n = c.target();
+        let east = n.cross(c.north()).normalize();
+        let (s, cs) = 5f32.to_radians().sin_cos();
+        let p1 = (n * cs + east * s) * c.planet_radius;
+        let p2 = (n * cs - east * s) * c.planet_radius;
+        let spread = |c: &OrbitCamera| {
+            let (a, b) = (project(c, p1), project(c, p2));
+            (a.x - b.x).abs()
+        };
+
+        c.set_focal_mm(16.0);
+        let wide = spread(&c);
+        c.set_focal_mm(135.0);
+        let tele = spread(&c);
+        assert!(
+            tele > wide * 4.0,
+            "长焦没有把地面点分得更开：广角 {wide} → 长焦 {tele}"
+        );
+        assert!(project(&c, c.focus_point()).length() < 1e-3, "长焦把目标点移出了中央");
+
+        // 焦距越大，单位像素对应的地面距离越小 → 拖动越稳、越细。
+        let mut a = earth();
+        let wide_sens = a.drag_sens();
+        a.set_focal_mm(135.0);
+        assert!(a.drag_sens() < wide_sens * 0.5, "长焦后拖动灵敏度没跟着变小");
     }
 
     /// 摆头和滚转都能直接设；目标点仍在正前方（pitch = yaw = 0 时）。
@@ -962,25 +1039,25 @@ mod tests {
         }
     }
 
-    /// 回正只动俯仰、摆头与滚转，不改变位置、目标高度和距离。
+    /// 回正只动俯仰、摆头与滚转，不改变位置、相机距离和焦距。
     #[test]
     fn reset_north_keeps_the_location() {
         let mut c = earth();
         c.pitch = 0.7;
         c.yaw = -0.5;
         c.bearing = -0.4;
-        c.set_height_m(120_000.0);
         c.set_distance_m(c.planet_radius * 3.0);
+        c.set_focal_mm(85.0);
         let n = c.target();
-        let (h, d) = (c.height, c.distance);
+        let (d, f) = (c.distance, c.focal_mm);
         let eye = c.eye();
         c.reset_north();
         assert!((c.target() - n).length() < 1e-6);
         assert_eq!(c.pitch, 0.0);
         assert_eq!(c.yaw, 0.0);
         assert_eq!(c.bearing, 0.0);
-        assert_eq!(c.height, h);
         assert_eq!(c.distance, d);
+        assert_eq!(c.focal_mm, f);
         assert!((c.eye() - eye).length() < 1e-6);
     }
 
@@ -998,37 +1075,35 @@ mod tests {
         );
     }
 
-    /// 只看目标点（pitch = yaw = 0）时，任何「目标高度 + 相机距离」组合
-    /// 都把目标点留在屏幕中央，而且相机真的在设定的高度和距离上。
+    /// 只看目标点（pitch = yaw = 0）时，任何相机距离下目标点都留在屏幕中央
+    /// （焦距也不影响），而且相机真的在设定的距离上、目标点在球面上。
     #[test]
     fn target_stays_centred_when_looking_at_it() {
         let mut c = earth();
         let r = c.planet_radius;
-        for (h_km, d_km) in [
-            (0.0f32, 100.0),
-            (0.0, 600.0),
-            (318.0, 800.0),
-            (3_580.0, 8_000.0),
-            (14_016.0, 14_016.0),
-        ] {
-            c.set_height_m(h_km * 1000.0);
+        for d_km in [32.0f32, 100.0, 600.0, 8_000.0, 14_016.0, 183_426.0] {
             c.set_distance_m(d_km * 1000.0);
-            let center = project(&c, c.focus_point());
+            for focal_mm in [10.0f32, DEFAULT_FOCAL_MM, 135.0, 400.0] {
+                c.set_focal_mm(focal_mm);
+                let center = project(&c, c.focus_point());
+                assert!(
+                    center.length() < 1e-3,
+                    "相机距离 {d_km} km / 焦距 {focal_mm} mm 时目标点不在中央：{center:?}"
+                );
+            }
             assert!(
-                center.length() < 1e-3,
-                "目标高度 {h_km} km / 相机距离 {d_km} km 时目标点不在中央：{center:?}"
+                ((c.eye() - c.focus_point()).length() - c.distance).abs()
+                    < (c.distance * 1e-5).max(10.0),
+                "相机距离 {d_km} km 时相机-目标距离不对：{} vs {}",
+                (c.eye() - c.focus_point()).length(),
+                c.distance
             );
             assert!(
-                ((c.eye() - c.focus_point()).length() - c.distance).abs() < 10.0,
-                "目标高度 {h_km} km / 相机距离 {d_km} km 时相机-目标距离不对"
-            );
-            assert!(
-                (c.altitude() - (h_km + d_km) * 1000.0).abs() < ((h_km + d_km) * 1000.0) * 1e-3
-                    + 10.0,
-                "目标高度 {h_km} km / 相机距离 {d_km} km 时海拔不对：{}",
+                (c.altitude() - d_km * 1000.0).abs() < (d_km * 1000.0) * 1e-3 + 10.0,
+                "相机距离 {d_km} km 时海拔不对：{}",
                 c.altitude()
             );
-            assert!((c.focus_point().length() - (r + h_km * 1000.0)).abs() < 10.0);
+            assert!((c.focus_point().length() - r).abs() < 10.0, "目标点不在球面上");
             assert!(c.eye().length() > r, "相机钻进了星球");
         }
     }
@@ -1060,7 +1135,6 @@ mod tests {
     fn zoom_toward_pulls_the_target_under_the_cursor() {
         let mut c = OrbitCamera {
             planet_radius: 1000.0,
-            height: 0.0,
             distance: 2000.0,
             ..Default::default()
         };
@@ -1167,7 +1241,6 @@ mod tests {
         let r = 6_371_000.0;
         let c = OrbitCamera {
             planet_radius: r,
-            height: 0.0,
             distance: r * MIN_DISTANCE_FACTOR,
             ..Default::default()
         };
