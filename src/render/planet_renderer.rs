@@ -21,6 +21,9 @@ pub const DEFAULT_GRID_QUADS: u32 = 256;
 const HEIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
 /// 与 `assets/shaders/planet.wgsl` 中的 `Uniforms` 严格对应。
+///
+/// `palette` 是分层设色的 256 级查找表（线性 RGB，`a` 固定 1），
+/// 片元按海拔位置直接查表；方案改动只需每帧重写这段 uniform，不重建管线。
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
@@ -31,6 +34,7 @@ struct Uniforms {
     planet: [f32; 4],
     /// `x`: 网格四边形数
     grid: [f32; 4],
+    palette: [[f32; 4]; crate::planet::palette::LUT_SIZE],
 }
 
 /// 星球渲染器持有的全部 GPU 资源。
@@ -357,7 +361,7 @@ impl PlanetRenderer {
         );
     }
 
-    /// 写入每帧的相机/星球参数。必须在 `begin_render_pass` 之前调用。
+    /// 写入每帧的相机/星球/色带参数。必须在 `begin_render_pass` 之前调用。
     pub fn prepare(
         &self,
         queue: &wgpu::Queue,
@@ -365,14 +369,17 @@ impl PlanetRenderer {
         planet_radius_m: f32,
         sea_level_m: f32,
         aspect: f32,
+        palette: &crate::planet::palette::HypsometricScheme,
     ) {
         let eye = camera.eye();
+        let lut = palette.lut();
         let uniforms = Uniforms {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             sun_dir: [0.55, 0.42, 0.72, 0.0],
             planet: [planet_radius_m, sea_level_m, 0.0, self.height_res as f32],
             grid: [self.grid_quads as f32, 0.0, 0.0, 0.0],
+            palette: *lut.linear_rgba(),
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }

@@ -31,6 +31,7 @@ use crate::planet::bake::{self, ExportPreset};
 use crate::planet::equirect::{self, EquirectGrid};
 use crate::planet::height::HeightField;
 use crate::planet::material;
+use crate::planet::palette::{HypsometricScheme, WATER_TOP_T};
 
 /// 一次导出的全部参数。
 #[derive(Clone, Debug)]
@@ -42,6 +43,8 @@ pub struct ExportOptions {
     pub sea_level_m: f32,
     pub seed: u32,
     pub out_dir: PathBuf,
+    /// 当前分层设色方案：决定彩色图配色，也决定烧入的河面颜色。
+    pub palette: HypsometricScheme,
     /// 河流矢量（§4.6）：高度图里只有河谷，河面在导出彩色图时才烧进去。
     /// 空网络表示不画河。
     pub rivers: RiverNetwork,
@@ -78,6 +81,8 @@ pub fn export(field: &HeightField, opts: &ExportOptions) -> Result<ExportReport,
 
     // --- 1. 经纬高度网格 + 彩色图（彩色图也从高度派生坡度）---
     let heights = bake::bake_heights(field, grid);
+    // 河面颜色跟随当前方案：取色带浅水端，保证「河汇入海」同色系。
+    let target = material::to_rgb8(opts.palette.sample(WATER_TOP_T));
     let mut albedo = bake_albedo(grid, &heights, opts);
     // 河网矢量烧进彩色图（高度图里仍只有 U 形谷，不含河面）
     paint_rivers(
@@ -87,6 +92,7 @@ pub fn export(field: &HeightField, opts: &ExportOptions) -> Result<ExportReport,
         &opts.rivers,
         opts.planet_radius_m,
         opts.sea_level_m,
+        target,
     );
     let bake_ms = bake_started.elapsed().as_secs_f32() * 1000.0;
 
@@ -146,6 +152,7 @@ fn paint_rivers(
     rivers: &RiverNetwork,
     radius_m: f32,
     sea_level_m: f32,
+    target: [u8; 3],
 ) {
     if rivers.node_dirs.is_empty() {
         return;
@@ -158,7 +165,6 @@ fn paint_rivers(
     let radius_m = radius_m.max(1.0);
     // 一个纬向像素对应的地面米数。
     let meters_per_px = (std::f32::consts::PI / h as f32) * radius_m;
-    let target = material::to_rgb8(material::RIVER);
 
     let stamp = |albedo: &mut [u8], dir: glam::Vec3, width_m: f32| {
         if !(width_m > 0.0) || !dir.is_finite() {
@@ -249,6 +255,7 @@ fn file_len(dir: &Path, name: &str) -> Result<u64, String> {
 /// 颜色只依赖高度、坡度和纬度，所以先由高度网格求法线/坡度，再查调色板。
 fn bake_albedo(grid: EquirectGrid, heights: &[f32], opts: &ExportOptions) -> Vec<u8> {
     let w = grid.width as usize;
+    let lut = opts.palette.lut();
     let mut out = vec![0u8; w * grid.height as usize * 3];
     out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         for x in 0..w {
@@ -258,7 +265,7 @@ fn bake_albedo(grid: EquirectGrid, heights: &[f32], opts: &ExportOptions) -> Vec
             let n = bake::normal_at(heights, grid, xi, yi, opts.planet_radius_m);
             let slope = bake::slope01(n, dir);
             let height_m = heights[y * w + x];
-            let c = material::albedo(height_m, opts.sea_level_m, slope, dir);
+            let c = material::albedo(height_m, opts.sea_level_m, slope, dir, &lut);
             row[x * 3..x * 3 + 3].copy_from_slice(&material::to_rgb8(c));
         }
     });
@@ -347,8 +354,28 @@ mod tests {
             sea_level_m: 0.0,
             seed: 7,
             out_dir: dir,
+            palette: HypsometricScheme::default(),
             rivers: RiverNetwork::default(),
         }
+    }
+
+    #[test]
+    fn export_colors_follow_the_selected_palette() {
+        // 灰度方案导出彩色图时应只剩灰阶（R≈G≈B），证明导出确实用了传入方案。
+        let field = demo_field(16);
+        let dir = temp_dir();
+        let mut opts = options(dir.clone(), ExportPreset::Albedo, 64);
+        opts.palette = crate::planet::palette::builtin_schemes()
+            .into_iter()
+            .find(|s| s.name == "黑白地形")
+            .expect("缺少黑白地形内置方案");
+        export(&field, &opts).unwrap();
+        let img = image::open(dir.join("planet_7_64x32.png")).unwrap().to_rgb8();
+        for (x, y, p) in img.enumerate_pixels() {
+            let spread = p.0.iter().max().unwrap() - p.0.iter().min().unwrap();
+            assert!(spread <= 8, "({x},{y}) 灰度方案里出现彩色像素 {p:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

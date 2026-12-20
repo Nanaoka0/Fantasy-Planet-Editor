@@ -3,7 +3,7 @@
 > 球面地形生成与编辑工具。技术上采用 **Rust + wgpu + egui**，主数据是"立方球高度图"，
 > 编辑方式为"直接在球面上刷地形"，最终交付为位图贴图。
 
-- 状态：**M6 已完成（自动生成管线：板块造山 + 水力侵蚀 + Priority-Flood/D8 河网矢量 + 河流 U 形下切 + 气候/生物群系 + §4.3 生成/显示分辨率分离 + 导出彩色图烧入河网）**；下一步 M7 打磨
+- 状态：**M6 已完成（自动生成管线：板块造山 + 水力侵蚀 + Priority-Flood/D8 河网矢量 + 河流 U 形下切 + 气候/生物群系 + §4.3 生成/显示分辨率分离 + 导出彩色图烧入河网 + 可编辑分层设色方案）**；下一步 M7 打磨
 - 最后更新：2026-12-19
 - 目标平台：Windows 10/11 x64（预留 Linux/macOS 交叉编译能力）
 - 开发机：RTX 4070 Ti / VS 2022 Community（MSVC 就绪）
@@ -191,9 +191,10 @@ src/
 ├── planet/
 │   ├── cube.rs          方向 ↔ 面 UV 映射（全项目地基，11 个测试）
 │   ├── height.rs        高度场量化、halo、脏矩形、CPU 权威 HeightField
-│   ├── equirect.rs      经纬投影约定（2:1 图、像素中心、极点处理）
-│   ├── bake.rs          经纬高度烘焙、法线/坡度、导出预设枚举
-│   ├── material.rs      反照率调色板（与 planet.wgsl 同色带，sRGB 输出）
+│   ├── equirect.rs      经纬投影约定（2:1 图、像素中心、极点处理、东在右的右手系）
+│   ├── bake.rs          经纬高度烘焙、法线/坡度、导出预设枚举、小地图预览
+│   ├── palette.rs       分层设色方案（色标渐变条、256 级 LUT、内置方案、JSON 导入导出）
+│   ├── material.rs      反照率配色（按 palette LUT 取样 + 坡度阴影/雪线，sRGB 输出）
 │   ├── mesh.rs          分面网格索引
 │   ├── pick.rs          射线 ↔ 位移球面求交、贴地圆环方向
 │   └── noise.rs         3D Perlin / fBm / ridged / domain warp
@@ -560,6 +561,8 @@ tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变�
 - [x] 星球形态生成选项：大陆形（1–8 块）、群岛形、盘古大陆（`PlanetKind`，CPU 与 WGSL 同步）；大陆形每块大陆用「倾斜椭圆 + 沿长轴偏移的次级叶 + 切平面淡出」，轮廓不规则而非圆形
 - [x] 视口右上角小地图：每次生成后用 CPU 高度场烘焙 2:1 彩色经纬缩略图（`bake::preview_rgba`），加载为 egui 纹理叠加在视口右上角
 - [x] 顶栏「生成」菜单 →「生成选项」窗口：把星球/形态/分辨率/GPU/种子控件全部移入窗口；调整参数不触发任何生成，只有点「确认生成」才置 `editor.regenerate`，取消/关闭只关窗口
+- [x] 分层设色：`planet::palette` 定义色标渐变条（`pos 0..1` 对应相对海平面 `-8000..+8000 m`，中点 0.5 = 海平面）与 6 套内置方案（地球写实 / 经典分层设色 / 复古羊皮纸 / 黑白地形 / 热力彩虹 / 柔和粉彩）；右侧面板入口 + PS 风格渐变条窗口（选内置、拖色标、双击/按钮添加、改色/位置/删除、改名、JSON 导出/导入）；CPU 导出、小地图与 `planet.wgsl` 共用 256 级查找表，改方案只刷新小地图/GPU uniform，不重新生成地形（不打印 `[gen]`）
+- [x] 修正地图左右镜像：世界经度统一为右手系（`+X` 为 0° 经线，`-Z` 为东、`+Z` 为西，与 cube 面朝向一致），相机 `target/geographic_north/lat_lon_of`、`equirect`、`bake::normal_at` 同步；3D 球面、导出经纬图与右上角小地图三方同向
 - [x] 接入 `Session::regenerate`：默认 GPU 只做基础合成（`terrain_gen.wgsl` 与 `terrain.rs`/`tectonics.rs` 逐函数同步，含板块场与分位数阈值），其余过程 CPU；可关闭 GPU 全走 CPU（结果相近，f32 舍入使河网差异约 0.2%）
 - [x] 参数面板：海陆比、山脉强度滑块；`terrain_params()` 传 `land_fraction/mountain_amount/radius_m`
 - **验收**：一键生成一个"看起来像真的"的星球，山脉成带、河流汇入海
@@ -576,6 +579,8 @@ tests/architecture.rs    分层守门员：领域层反向依赖、main.rs 变�
   7. **大陆掩膜别在切平面背面硬截断**：椭圆掩膜若直接 `dot(shape, center) <= 0 → 0`，被拉长的大陆会越过 90° 大圆并被切成笔直海岸线；改为 `smoothstep(0, 0.35, w)` 平滑淡出，直线边消失。
   8. **egui `MenuBar` 会 `set_min_size(available_width)` 占满整行**：直接放进顶栏 `horizontal` 会把后面的导出/撤销/回正按钮全部挤出窗口；必须包在固定宽度的 `allocate_ui_with_layout` 里。
   9. **生成只走「确认」**：界面里除生成选项窗口的「确认生成」外不再有任何 `editor.regenerate = true`；下拉框/滑块只改 `Editor` 字段，不再自动重建星球。
+  10. **经纬左右镜像来自左手系世界坐标**：旧 `dir = (cos·cos, sin, +cos·sin)` 让东在球外视图的左侧，而导出图/小地图按标准「东在右」布局，所以小地图与球面看起来左右相反。统一改右手系：`z = -cos·sin`、相机 `target/geographic_north/lat_lon_of` 同步、`bake::normal_at` 的东向切向改 `(dir.z, 0, -dir.x)`，法线测试的 `east × north` 才朝外；`brush/climate/noise` 测试里自造的方向公式只用于内部场，不需要改。改完后 3D / 导出 / 小地图同向。
+  11. **分层设色是着色而非重新生成**：方案只影响 `material::albedo`、导出烧河目标色、小地图 `preview_rgba` 和 `planet.wgsl` 的 `Uniforms.palette`（256×vec4 线性 RGB，与 `GradientLut::linear_rgba` 内存布局一致）；修改方案只置 `editor.palette_dirty` 重烘小地图并请求重绘，不能置 `regenerate`。CPU 用 sRGB 插值、GPU 用线性空间 LUT；256 级表在 0.5→0.512 的急变海岸色标附近有最大约 0.09 的插值误差，单测按此放宽。方案 JSON 用 `serde` derive，导入走 `HypsometricScheme::from_json` 校验（2–16 个色标、位置 0–1、自动按位置排序）。
 
 ### M7 — 打磨（2 天）
 - [ ] `.fpe` 工程保存/加载

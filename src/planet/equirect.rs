@@ -7,11 +7,11 @@
 //!
 //! - `u ∈ [0, 1)` 向东增加，`u = 0` 是 -180° 经线，`u = 0.5` 是 0° 经线；
 //! - `v ∈ [0, 1]` 向南增加，`v = 0` 是北极（图像第一行），`v = 1` 是南极；
-//! - 世界方向与 `cube` 模块一致：`+Y` 是北极，0° 经线落在 `+X`，
-//!   90° 经线落在 `+Z`：
+//! - 世界方向与 `cube` 模块一致（右手系）：`+Y` 是北极，0° 经线落在 `+X`，
+//!   90° 经线落在 `-Z`（从球外看 0° 经线时东在右侧，与地图、导出一致）：
 //!
 //! ```text
-//! dir(u, v) = ( cos(lat)·cos(lon), sin(lat), cos(lat)·sin(lon) )
+//! dir(u, v) = ( cos(lat)·cos(lon), sin(lat), -cos(lat)·sin(lon) )
 //! lon = (u - 0.5) · 2π        lat = (0.5 - v) · π
 //! ```
 //!
@@ -74,7 +74,7 @@ pub fn dir_from_equirect(u: f32, v: f32) -> Vec3 {
     let lat = (0.5 - v) * std::f32::consts::PI;
     let (sin_lat, cos_lat) = lat.sin_cos();
     let (sin_lon, cos_lon) = lon.sin_cos();
-    Vec3::new(cos_lat * cos_lon, sin_lat, cos_lat * sin_lon)
+    Vec3::new(cos_lat * cos_lon, sin_lat, -cos_lat * sin_lon)
 }
 
 /// 球面方向 -> 经纬坐标。`u` 归一化到 `[0, 1)`，极点处经度无意义（返回 0.5）。
@@ -87,7 +87,7 @@ pub fn equirect_uv_from_dir(dir: Vec3) -> (f32, f32) {
     if d.x * d.x + d.z * d.z < 1e-12 {
         return (0.5, v);
     }
-    let u = (d.z.atan2(d.x) / TAU + 0.5).rem_euclid(1.0);
+    let u = ((-d.z).atan2(d.x) / TAU + 0.5).rem_euclid(1.0);
     (u, v)
 }
 
@@ -120,6 +120,18 @@ mod tests {
         let south = dir_from_equirect(0.8, 1.0);
         assert!(north.y > 0.999, "{north:?}");
         assert!(south.y < -0.999, "{south:?}");
+    }
+
+    #[test]
+    fn east_is_to_the_right_of_the_map() {
+        // u 向东增加：0° 经线处 90°E 应在 +X 面的右侧（从球外看，东在右）。
+        let east = dir_from_equirect(0.5 + 1.0 / 360.0, 0.5);
+        assert!(east.z < 0.0, "u 向东增加应沿 -Z 方向（东在右）: {east:?}");
+        // 在 +X 面上，u_axis 是 -Z：偏东的点 s 必须为正。
+        let d = dir_from_equirect(0.5 + 1.0 / 360.0, 0.5);
+        let (face, s, _) = crate::planet::cube::face_st_from_dir(d);
+        assert_eq!(face, Face::Px);
+        assert!(s > 0.0, "偏东的点应在 +X 面右侧，实际 s={s} d={d:?}");
     }
 
     #[test]

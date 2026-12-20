@@ -339,6 +339,7 @@ impl Session {
             MAP_W,
             editor.sea_level_m,
             editor.planet_radius_m,
+            &editor.palette,
         );
         let image = egui::ColorImage::from_rgba_unmultiplied([MAP_W as usize, MAP_H as usize], &rgba);
         match &mut self.minimap {
@@ -693,6 +694,7 @@ impl Session {
             sea_level_m: editor.sea_level_m,
             seed: editor.seed,
             out_dir: export_dir(),
+            palette: editor.palette.clone(),
             rivers: self.rivers.clone(),
         };
 
@@ -809,6 +811,12 @@ impl Session {
 
         if std::mem::take(&mut editor.regenerate) {
             self.regenerate(editor);
+        }
+
+        // 分层设色改动只重烘小地图 / 重传 GPU 色带，绝不重新生成地形。
+        if std::mem::take(&mut editor.palette_dirty) {
+            self.update_minimap(editor);
+            self.egui_ctx.request_repaint();
         }
 
         if std::mem::take(&mut editor.reset_view) {
@@ -1033,8 +1041,9 @@ impl Session {
             &self.queue,
             &self.camera,
             editor.planet_radius_m,
-            0.0,
+            editor.sea_level_m,
             aspect,
+            &editor.palette,
         );
         self.cursor.prepare(&self.queue, &self.camera, aspect);
 

@@ -6,6 +6,49 @@
 use crate::app::editor::{Editor, Tool};
 use crate::i18n::Lang;
 use crate::planet::bake::ExportPreset;
+use crate::planet::palette::{ColorStop, HypsometricScheme, MAX_STOPS, MIN_STOPS};
+
+/// 在给定矩形里画一条 256 级渐变（来自当前分层设色方案）。
+fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, palette: &HypsometricScheme) {
+    let n = 160usize;
+    let w = rect.width() / n as f32;
+    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(10, 12, 16));
+    for i in 0..n {
+        let t = (i as f32 + 0.5) / n as f32;
+        let rgb = crate::planet::material::to_rgb8(palette.sample(t));
+        let x0 = rect.left() + i as f32 * w;
+        let r = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.top()),
+            egui::pos2((x0 + w + 0.6).min(rect.right()), rect.bottom()),
+        );
+        painter.rect_filled(r, 0.0, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 78, 90)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// 只读渐变预览条（右侧面板 / 方案窗口用）。
+fn draw_gradient_preview(ui: &mut egui::Ui, palette: &HypsometricScheme, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    paint_gradient(&ui.painter_at(rect), rect, palette);
+}
+
+/// 在渐变条上找离光标最近的色标（命中半径 14 px）。
+fn nearest_palette_stop(stops: &[ColorStop], rect: egui::Rect, px: f32) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, s) in stops.iter().enumerate() {
+        let x = rect.left() + s.pos * rect.width();
+        let d = (px - x).abs();
+        if d <= 14.0 && best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((i, d));
+        }
+    }
+    best.map(|(i, _)| i)
+}
 
 /// 绘制整个界面（顶栏 / 左侧工具栏 / 右侧视角与导出 / 底部状态栏 / 小地图）。
 pub fn draw_ui(
@@ -332,6 +375,20 @@ pub fn draw_ui(
             ));
             ui.small(format!("{}: {}", lang.t("export.output"), r.dir));
         }
+
+        // --- 分层设色：入口 + 渐变预览（点开窗口里像 PS 渐变条一样编辑）---
+        ui.separator();
+        ui.heading(lang.t("palette.title"));
+        ui.label(format!(
+            "{}: {}",
+            lang.t("palette.current"),
+            editor.palette.name
+        ));
+        let w = ui.available_width().min(220.0).max(120.0);
+        draw_gradient_preview(ui, &editor.palette, egui::vec2(w, 16.0));
+        if ui.button(lang.t("palette.edit")).clicked() {
+            editor.show_palette_editor = true;
+        }
     });
 
     // 生成选项窗口：调整参数不触发任何重新生成，只有「确认生成」才置位。
@@ -411,6 +468,287 @@ pub fn draw_ui(
             });
         });
     editor.show_generation_options = show_options && !close_options;
+
+    // 分层设色编辑窗口：PS 风格渐变条。只改着色方案，绝不触发重新生成地形。
+    let mut show_palette = editor.show_palette_editor;
+    egui::Window::new(lang.t("palette.window.title"))
+        .open(&mut show_palette)
+        .collapsible(true)
+        .resizable(true)
+        .default_width(620.0)
+        .show(&ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(lang.t("palette.builtin"));
+                let current_name = editor.palette.name.clone();
+                egui::ComboBox::from_id_salt("palette_builtin")
+                    .selected_text(current_name)
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for s in crate::planet::palette::builtin_schemes() {
+                            let is_current =
+                                editor.palette.name == s.name && editor.palette.stops == s.stops;
+                            if ui.selectable_label(is_current, &s.name).clicked() {
+                                editor.replace_palette(s);
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.label(lang.t("palette.name"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.palette.name).desired_width(180.0),
+                );
+            });
+
+            ui.add_space(4.0);
+            ui.label(lang.t("palette.hint"));
+
+            // --- 渐变条 + 可拖动色标 ---
+            let drag_id = ui.make_persistent_id("palette_gradient_drag");
+            let bar_h = 26.0f32;
+            let handle_h = 18.0f32;
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().max(260.0), bar_h + handle_h + 4.0),
+                egui::Sense::click_and_drag(),
+            );
+            let bar_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), bar_h));
+            paint_gradient(&ui.painter_at(bar_rect), bar_rect, &editor.palette);
+            let painter = ui.painter_at(rect);
+            // 海平面固定在中点 0.5。
+            let mid_x = rect.left() + 0.5 * rect.width();
+            painter.line_segment(
+                [
+                    egui::pos2(mid_x, bar_rect.top()),
+                    egui::pos2(mid_x, bar_rect.bottom()),
+                ],
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 150)),
+            );
+            let base_y = bar_rect.bottom() + handle_h;
+            let sel = editor
+                .selected_palette_stop
+                .min(editor.palette.stops.len().saturating_sub(1));
+            for (i, s) in editor.palette.stops.iter().enumerate() {
+                let x = rect.left() + s.pos * rect.width();
+                let half = if i == sel { 7.0 } else { 5.0 };
+                let pts = vec![
+                    egui::pos2(x, bar_rect.bottom()),
+                    egui::pos2(x - half, base_y),
+                    egui::pos2(x + half, base_y),
+                ];
+                let fill = egui::Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
+                let stroke = if i == sel {
+                    egui::Stroke::new(2.0, egui::Color32::WHITE)
+                } else {
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(16, 18, 22))
+                };
+                painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+            }
+
+            let mut drag_active = ui
+                .memory(|m| m.data.get_temp::<bool>(drag_id).unwrap_or(false));
+            if resp.drag_started() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if let Some(i) = nearest_palette_stop(&editor.palette.stops, rect, p.x) {
+                        editor.selected_palette_stop = i;
+                        drag_active = true;
+                    } else {
+                        drag_active = false;
+                    }
+                }
+                ui.memory_mut(|m| m.data.insert_temp(drag_id, drag_active));
+            }
+            if resp.dragged() && drag_active {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let t = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let cur = editor
+                        .selected_palette_stop
+                        .min(editor.palette.stops.len().saturating_sub(1));
+                    if let Some(stop) = editor.palette.stops.get(cur) {
+                        if (stop.pos - t).abs() > 1e-4 {
+                            let new_idx = editor.palette.set_stop_pos(cur, t);
+                            editor.selected_palette_stop = new_idx;
+                            editor.palette_dirty = true;
+                        }
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                ui.memory_mut(|m| m.data.insert_temp(drag_id, false));
+            }
+            if resp.double_clicked() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let t = ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    if let Some(at) = editor.palette.add_stop(t) {
+                        editor.selected_palette_stop = at;
+                        editor.palette_dirty = true;
+                    } else {
+                        editor.palette_notice =
+                            Some((false, lang.t("palette.max_stops").to_string()));
+                    }
+                }
+            } else if resp.clicked() && !resp.dragged() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if let Some(i) = nearest_palette_stop(&editor.palette.stops, rect, p.x) {
+                        editor.selected_palette_stop = i;
+                    }
+                }
+            }
+
+            // --- 当前选中色标的颜色 / 位置 / 删除 / 添加 ---
+            ui.separator();
+            let n = editor.palette.stops.len();
+            let sel = editor.selected_palette_stop.min(n.saturating_sub(1));
+            editor.selected_palette_stop = sel;
+            if let Some(stop) = editor.palette.stops.get(sel).copied() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} {}/{}", lang.t("palette.stop"), sel + 1, n));
+                    ui.separator();
+                    ui.label(lang.t("palette.color"));
+                    let mut rgb = stop.color;
+                    if ui.color_edit_button_srgb(&mut rgb).changed() {
+                        if let Some(s) = editor.palette.stops.get_mut(sel) {
+                            s.color = rgb;
+                        }
+                        editor.palette_dirty = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            n > MIN_STOPS,
+                            egui::Button::new(lang.t("palette.remove_stop")),
+                        )
+                        .clicked()
+                        && editor.palette.remove_stop(sel)
+                    {
+                        editor.selected_palette_stop =
+                            sel.min(editor.palette.stops.len().saturating_sub(1));
+                        editor.palette_dirty = true;
+                    }
+                    if ui
+                        .add_enabled(n < MAX_STOPS, egui::Button::new(lang.t("palette.add_stop")))
+                        .clicked()
+                    {
+                        let pos = if sel + 1 < n {
+                            (stop.pos + editor.palette.stops[sel + 1].pos) * 0.5
+                        } else if sel > 0 {
+                            (stop.pos + editor.palette.stops[sel - 1].pos) * 0.5
+                        } else {
+                            0.5
+                        };
+                        let at = editor.palette.add_stop(pos);
+                        if let Some(at) = at {
+                            editor.selected_palette_stop = at;
+                            editor.palette_dirty = true;
+                        } else {
+                            editor.palette_notice =
+                                Some((false, lang.t("palette.max_stops").to_string()));
+                        }
+                    }
+                });
+
+                let mut pos = stop.pos;
+                ui.horizontal(|ui| {
+                    ui.label(lang.t("palette.position"));
+                    let pos_resp = ui.add(
+                        egui::Slider::new(&mut pos, 0.0..=1.0).custom_formatter(|v, _| {
+                            format!(
+                                "{:.1}% · {:+.0} m",
+                                v * 100.0,
+                                HypsometricScheme::altitude_m(v as f32)
+                            )
+                        }),
+                    );
+                    if pos_resp.changed() && (pos - stop.pos).abs() > 1e-5 {
+                        let new_idx = editor.palette.set_stop_pos(sel, pos);
+                        editor.selected_palette_stop = new_idx;
+                        editor.palette_dirty = true;
+                    }
+                });
+            }
+
+            // --- 方案导出 / 导入（JSON 文件）---
+            ui.separator();
+            ui.label(lang.t("palette.path"));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.palette_io_path).desired_width(320.0),
+                );
+                if ui.button(lang.t("palette.export")).clicked() {
+                    let path_text = editor.palette_io_path.trim().to_string();
+                    if path_text.is_empty() {
+                        editor.palette_notice = Some((
+                            false,
+                            format!(
+                                "{}: {}",
+                                lang.t("palette.export_failed"),
+                                lang.t("palette.path")
+                            ),
+                        ));
+                    } else {
+                        let path = std::path::PathBuf::from(&path_text);
+                        let json = editor.palette.to_json_pretty();
+                        let res = (|| -> std::io::Result<()> {
+                            if let Some(parent) = path.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                            }
+                            std::fs::write(&path, json)
+                        })();
+                        match res {
+                            Ok(()) => {
+                                editor.palette_notice = Some((
+                                    true,
+                                    format!("{} {}", lang.t("palette.export_ok"), path_text),
+                                ));
+                            }
+                            Err(e) => {
+                                editor.palette_notice = Some((
+                                    false,
+                                    format!("{}: {e}", lang.t("palette.export_failed")),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if ui.button(lang.t("palette.import")).clicked() {
+                    let path_text = editor.palette_io_path.trim().to_string();
+                    let res = if path_text.is_empty() {
+                        Err(lang.t("palette.path").to_string())
+                    } else {
+                        std::fs::read_to_string(&path_text)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                HypsometricScheme::from_json(&text).map_err(|e| e.to_string())
+                            })
+                    };
+                    match res {
+                        Ok(scheme) => {
+                            let name = scheme.name.clone();
+                            editor.replace_palette(scheme);
+                            editor.palette_notice = Some((
+                                true,
+                                format!("{}: {}", lang.t("palette.import_ok"), name),
+                            ));
+                        }
+                        Err(e) => {
+                            editor.palette_notice = Some((
+                                false,
+                                format!("{}: {e}", lang.t("palette.import_failed")),
+                            ));
+                        }
+                    }
+                }
+            });
+            if let Some((ok, msg)) = editor.palette_notice.clone() {
+                let color = if ok {
+                    egui::Color32::from_rgb(120, 200, 140)
+                } else {
+                    egui::Color32::from_rgb(230, 120, 110)
+                };
+                ui.colored_label(color, msg);
+            }
+        });
+    editor.show_palette_editor = show_palette;
 
     // 视口右上角的小地图（2:1 彩色经纬缩略图）。
     if let Some(tex) = minimap {

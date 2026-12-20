@@ -11,6 +11,8 @@ struct Uniforms {
     planet: vec4<f32>,
     // x: 网格分辨率(四边形数)
     grid: vec4<f32>,
+    // 分层设色查找表：256 级线性 RGB（与 CPU palette::lut().linear_rgba() 一致）
+    palette: array<vec4<f32>, 256>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -105,6 +107,20 @@ fn smoothstep01(e0: f32, e1: f32, x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// 海拔 -> 色带位置：-8000 m .. +8000 m 对应 0..1，海平面正好在 0.5。
+// 与 Rust 侧 `palette::ELEVATION_SPAN_M` / `palette::WATER_TOP_T` 严格一致。
+const ELEVATION_SPAN_M: f32 = 16000.0;
+const WATER_TOP_T: f32 = 0.487;
+
+/// 查分层设色色带（线性 RGB，表项之间线性插值）。
+fn palette_at(t: f32) -> vec3<f32> {
+    let x = clamp(t, 0.0, 1.0) * 255.0;
+    let i0 = u32(floor(x));
+    let i1 = min(i0 + 1u, 255u);
+    let f = x - f32(i0);
+    return mix(u.palette[i0].rgb, u.palette[i1].rgb, f);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let radius = u.planet.x;
@@ -144,58 +160,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let slope = 1.0 - clamp(dot(n, dir), 0.0, 1.0);
     let alt = h - sea;
-
-    // --- 调色板（sRGB）---
-    let deep = srgb_to_linear(vec3<f32>(0.015, 0.075, 0.18));
-    let mid_ocean = srgb_to_linear(vec3<f32>(0.04, 0.19, 0.38));
-    let shallow = srgb_to_linear(vec3<f32>(0.12, 0.46, 0.60));
-    let beach = srgb_to_linear(vec3<f32>(0.78, 0.72, 0.52));
-    let grass = srgb_to_linear(vec3<f32>(0.23, 0.40, 0.17));
-    let dry_grass = srgb_to_linear(vec3<f32>(0.42, 0.44, 0.24));
-    let rock = srgb_to_linear(vec3<f32>(0.38, 0.35, 0.31));
-    let dark_rock = srgb_to_linear(vec3<f32>(0.24, 0.22, 0.20));
-    let snow = srgb_to_linear(vec3<f32>(0.93, 0.95, 0.98));
-
     let lat = abs(dir.y); // 0 赤道，1 两极
+    // 雪 / 冰的颜色取色带最高端（默认方案里是雪白）。
+    let peak = palette_at(1.0);
 
-    var color = grass;
+    // --- 分层设色：按海拔查自定义色带，与 CPU `material::albedo` 同一套规则 ---
+    var color = palette_at(clamp(0.5 + alt / ELEVATION_SPAN_M, 0.0, 1.0));
 
     if (alt < 0.0) {
-        // 海洋：按深度过渡
-        let depth = clamp(-alt / 4200.0, 0.0, 1.0);
-        color = mix(shallow, mid_ocean, smoothstep01(0.0, 0.35, depth));
-        color = mix(color, deep, smoothstep01(0.35, 1.0, depth));
+        // 水下：按色带左半边查色；贴近海岸的浅水不采到 0.5 的滩涂色。
+        color = palette_at(min(clamp(0.5 + alt / ELEVATION_SPAN_M, 0.0, 1.0), WATER_TOP_T));
     } else {
-        // 陆地：沙滩 -> 草地 -> 岩石 -> 雪
-        let beach_t = 1.0 - smoothstep01(6.0, 55.0, alt);
-        color = mix(grass, beach, beach_t * 0.70);
+        // 坡度阴影：陡坡略暗，保留地貌可读性，不改色相。
+        let shade = 1.0 - 0.38 * smoothstep01(0.08, 0.55, slope);
+        color = color * shade;
 
-        // 干燥带：低纬度内陆偏黄
-        let arid = smoothstep01(0.55, 0.95, abs(dir.y)) * (1.0 - smoothstep01(400.0, 2000.0, alt));
-        color = mix(color, dry_grass, arid * 0.45);
-
-        // 高海拔岩石
-        let rock_t = smoothstep01(1600.0, 3400.0, alt);
-        color = mix(color, rock, rock_t);
-
-        // 陡坡裸岩
-        let slope_rock = smoothstep01(0.10, 0.42, slope);
-        color = mix(color, dark_rock, slope_rock * 0.85);
-
-        // 雪线：高海拔 + 高纬度
-        let snow_alt = smoothstep01(3400.0, 4600.0, alt);
-        let snow_lat = smoothstep01(0.68, 0.90, lat);
-        let snow_t = max(snow_alt, snow_lat * smoothstep01(300.0, 1200.0, alt));
-        color = mix(color, snow, clamp(snow_t, 0.0, 1.0));
-
-        // 坡面不积雪
-        color = mix(color, rock, smoothstep01(0.30, 0.55, slope) * snow_t);
+        // 高纬陆地的雪盖（高纬 + 一定海拔才积雪）。
+        let snow_lat = smoothstep01(0.68, 0.90, lat) * smoothstep01(300.0, 1200.0, alt);
+        color = mix(color, peak, clamp(snow_lat, 0.0, 1.0));
     }
 
-    // 极地海冰：边缘用高度值扰动，避免出现一圈生硬的圆边
-    let lat_ice = abs(dir.y) + h * 0.00004;
+    // 极地海冰：边缘用高度扰动，避免出现一圈生硬的圆边
+    let lat_ice = lat + h * 0.00004;
     let ice = smoothstep01(0.93, 0.985, lat_ice);
-    color = mix(color, snow, ice * 0.95);
+    color = mix(color, peak, ice * 0.95);
 
     // --- 光照 ---
     let sun = normalize(u.sun_dir.xyz);
@@ -257,19 +245,19 @@ fn fs_water(in: VsOut) -> @location(0) vec4<f32> {
     let to_cam = normalize(u.camera_pos.xyz - in.world);
 
     // 水色由真实水深决定：高度图已相对海平面，负值即水下深度。
-    // 这样远洋是深蓝、大陆架是青绿，海底的噪声纹理不会透上来。
+    // 颜色直接查分层设色色带左半边，与导出彩色图的海洋配色一致。
+    let sea = u.planet.y;
     let h = sample_height(in.face, in.uv);
-    let depth = clamp(-h / 4200.0, 0.0, 1.0);
-    let shallow = srgb_to_linear(vec3<f32>(0.13, 0.47, 0.60));
-    let mid_ocean = srgb_to_linear(vec3<f32>(0.04, 0.20, 0.39));
-    let deep = srgb_to_linear(vec3<f32>(0.012, 0.06, 0.16));
+    let alt = h - sea;
+    let depth = clamp(-alt / 4200.0, 0.0, 1.0);
+    let peak = palette_at(1.0);
 
     let n = dir;
     let ndl = max(dot(n, sun), 0.0);
     let fresnel = pow(1.0 - clamp(dot(n, to_cam), 0.0, 1.0), 4.0);
 
-    var col = mix(shallow, mid_ocean, smoothstep01(0.0, 0.35, depth));
-    col = mix(col, deep, smoothstep01(0.35, 1.0, depth));
+    let col_t = min(clamp(0.5 + alt / ELEVATION_SPAN_M, 0.0, 1.0), WATER_TOP_T);
+    var col = palette_at(col_t);
 
     // 天空反射：掠射角偏亮，形成行星边缘的蓝色环
     let sky = srgb_to_linear(vec3<f32>(0.34, 0.55, 0.78));
@@ -290,7 +278,7 @@ fn fs_water(in: VsOut) -> @location(0) vec4<f32> {
     // 极地海冰（边缘用高度扰动，避免生硬的圆边）
     let lat_ice = abs(dir.y) + h * 0.00004;
     let ice = smoothstep01(0.93, 0.985, lat_ice);
-    col = mix(col, srgb_to_linear(vec3<f32>(0.93, 0.95, 0.98)) * (0.35 + 0.70 * ndl), ice);
+    col = mix(col, peak * (0.35 + 0.70 * ndl), ice);
     alpha = mix(alpha, 1.0, ice);
 
     return vec4<f32>(col, alpha);

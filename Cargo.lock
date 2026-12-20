@@ -649,6 +649,7 @@ dependencies = [
  "image",
  "pollster",
  "rayon",
+ "serde",
  "serde_json",
  "wgpu",
  "winit",

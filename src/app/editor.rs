@@ -11,6 +11,7 @@ use crate::gen::terrain::{
     DEFAULT_MOUNTAIN_AMOUNT,
 };
 use crate::planet::bake::ExportPreset;
+use crate::planet::palette::HypsometricScheme;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
 
 /// 一次导出的结果摘要，供状态栏显示。纯数据，与 `export` 适配层解耦。
@@ -81,6 +82,19 @@ pub struct Editor {
     pub regenerate: bool,
     /// 是否打开「生成选项」窗口（只有窗口里的确认按钮会置 `regenerate`）。
     pub show_generation_options: bool,
+    // --- 分层设色（类似 PS 渐变条的色带；只影响着色，不触发重新生成）---
+    /// 当前分层设色方案（由色标组成，`pos = 0.5` 是海平面）。
+    pub palette: HypsometricScheme,
+    /// 方案被改过，需要刷新小地图纹理（GPU 颜色每帧从方案重建 uniform）。
+    pub palette_dirty: bool,
+    /// 是否打开「分层设色」编辑窗口。
+    pub show_palette_editor: bool,
+    /// 当前选中的色标下标（编辑窗口用）。
+    pub selected_palette_stop: usize,
+    /// 方案 JSON 的导入 / 导出路径（相对当前工作目录或绝对路径）。
+    pub palette_io_path: String,
+    /// 最近一次方案导入 / 导出的提示：`Some((成功, 文案))`。
+    pub palette_notice: Option<(bool, String)>,
     /// 请求重置视角。
     pub reset_view: bool,
     /// 请求回正：俯仰归零、正北朝上（位置不变）。
@@ -135,6 +149,12 @@ impl Default for Editor {
             view_dirty: false,
             regenerate: false,
             show_generation_options: false,
+            palette: HypsometricScheme::default(),
+            palette_dirty: false,
+            show_palette_editor: false,
+            selected_palette_stop: 0,
+            palette_io_path: "exports/palette.json".to_string(),
+            palette_notice: None,
             reset_view: false,
             reset_north: false,
             undo_requested: false,
@@ -163,6 +183,15 @@ impl Editor {
             radius_m: self.planet_radius_m,
             ..Default::default()
         }
+    }
+
+    /// 换上一套分层设色方案（内置预设 / 导入文件）：规范化、选中第一个色标，
+    /// 并标记小地图需要刷新。只影响着色，不触发地形重新生成。
+    pub fn replace_palette(&mut self, mut scheme: HypsometricScheme) {
+        scheme.normalize();
+        self.selected_palette_stop = 0;
+        self.palette = scheme;
+        self.palette_dirty = true;
     }
 }
 

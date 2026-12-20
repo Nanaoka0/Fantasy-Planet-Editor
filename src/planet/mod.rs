@@ -7,4 +7,5 @@ pub mod height;
 pub mod material;
 pub mod mesh;
 pub mod noise;
+pub mod palette;
 pub mod pick;

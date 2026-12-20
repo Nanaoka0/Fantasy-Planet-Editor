@@ -59,13 +59,15 @@ pub fn bake_heights(field: &HeightField, grid: EquirectGrid) -> Vec<f32> {
 
 /// 小地图预览：把高度场烘焙成 2:1 彩色经纬缩略图（RGBA8，行优先）。
 ///
-/// 与导出彩色图同一套调色板（`material::albedo`），只是尺寸小、不烧河网。
+/// 与导出彩色图同一套分层设色（`palette`），只是尺寸小、不烧河网。
 pub fn preview_rgba(
     field: &HeightField,
     width: u32,
     sea_level_m: f32,
     planet_radius_m: f32,
+    palette: &crate::planet::palette::HypsometricScheme,
 ) -> Vec<u8> {
+    let lut = palette.lut();
     let grid = EquirectGrid::from_width(width.max(2));
     let heights = bake_heights(field, grid);
     let w = grid.width as usize;
@@ -81,6 +83,7 @@ pub fn preview_rgba(
                 sea_level_m,
                 slope,
                 dir,
+                &lut,
             );
             let rgb = crate::planet::material::to_rgb8(c);
             row[x * 4..x * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
@@ -145,7 +148,7 @@ pub fn normal_at(heights: &[f32], grid: EquirectGrid, x: u32, y: u32, radius_m: 
 
     // 单位切向：东向 = ∂dir/∂lon / |∂dir/∂lon|，北向 = ∂dir/∂lat（单位长）。
     let cos_lat = (dir.x * dir.x + dir.z * dir.z).sqrt().max(1e-6);
-    let east = Vec3::new(-dir.z, 0.0, dir.x) / cos_lat;
+    let east = Vec3::new(dir.z, 0.0, -dir.x) / cos_lat;
     let north = (Vec3::Y - dir * dir.y).normalize_or_zero();
 
     let r = (radius_m + h_center).max(1.0);
@@ -194,7 +197,7 @@ mod tests {
                     (y as f32 + 0.5) / grid.height as f32,
                 );
                 let d = dir_from_equirect(u, v);
-                let lon = d.z.atan2(d.x);
+                let lon = (-d.z).atan2(d.x);
                 let lat = d.y.asin();
                 out.push(f(lon, lat));
             }
@@ -253,7 +256,7 @@ mod tests {
         let grid = EquirectGrid::new(256, 128);
         let h = |u: f32, v: f32| {
             let d = dir_from_equirect(u, v);
-            100_000.0 * d.z.atan2(d.x).sin()
+            100_000.0 * (-d.z).atan2(d.x).sin()
         };
         let heights = {
             let mut out = Vec::with_capacity(grid.pixel_count());
@@ -276,7 +279,9 @@ mod tests {
         let p = |u: f32, v: f32| dir_from_equirect(u, v) * (R + h(u, v));
         let east = p(u0 + du, v0) - p(u0 - du, v0);
         let south = p(u0, v0 + dv) - p(u0, v0 - dv);
-        let want = east.cross(south).normalize();
+        // 右手系：北向 = -south，east × north 才是外法线（east × south 朝内）。
+        let north = -south;
+        let want = east.cross(north).normalize();
 
         let got = normal_at(&heights, grid, x, y, R);
         let err = got.dot(want).clamp(-1.0, 1.0).acos();
@@ -301,8 +306,8 @@ mod tests {
         let slope = slope01(n, d);
         assert!(slope > 0.0 && slope < 1.0);
         // 不能直接和世界 +Z 比：像素经度略大于 0，径向法线本身就有 +Z 分量。
-        // 要比较的是法线相对**当地东向切向**的倾斜。
-        let east = Vec3::new(-d.z, 0.0, d.x).normalize();
+        // 要比较的是法线相对**当地东向切向**的倾斜（右手系：东 = (d.z, 0, -d.x)）。
+        let east = Vec3::new(d.z, 0.0, -d.x).normalize();
         assert!(
             n.dot(east) < 0.0,
             "西高东低时法线应偏向西，实际 {n:?}，当地东向 {east:?}"
@@ -338,7 +343,13 @@ mod tests {
                 }
             }
         }
-        let rgba = preview_rgba(&f, 64, 0.0, 6_371_000.0);
+        let rgba = preview_rgba(
+            &f,
+            64,
+            0.0,
+            6_371_000.0,
+            &crate::planet::palette::HypsometricScheme::default(),
+        );
         assert_eq!(rgba.len(), 64 * 32 * 4);
         assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
         // 北半球中低纬行是陆地色（绿 > 蓝），南半球中纬行是海洋色（蓝 > 绿）。

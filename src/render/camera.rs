@@ -67,7 +67,7 @@ const LOOK_SENS: f32 = 0.005;
 /// 目标点永远在球面上，`distance` 既是相机到目标点的直线距离，也是相机海拔。
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
-    /// 目标点的经度（弧度）。0 在 +X，+90° 在 +Z。
+    /// 目标点的经度（弧度）。0 在 +X，+90° 在 -Z（右手系，东在右）。
     pub lon: f32,
     /// 目标点的纬度（弧度），范围 `[-π/2, π/2]`。越过极点时会折到另一侧
     /// （经度同时转 180°），所以可以一路拖过北极再拖回来，不会卡住。
@@ -118,8 +118,8 @@ impl Default for OrbitCamera {
 fn geographic_north(lon: f32, lat: f32) -> Vec3 {
     let (sp, cp) = lat.sin_cos();
     let (sl, cl) = lon.sin_cos();
-    // d(dir)/dlat
-    Vec3::new(-sp * cl, cp, -sp * sl)
+    // d(dir)/dlat（世界坐标右手系，与 `planet::equirect` 一致）
+    Vec3::new(-sp * cl, cp, sp * sl)
 }
 
 impl OrbitCamera {
@@ -139,7 +139,7 @@ impl OrbitCamera {
     pub fn target(&self) -> Vec3 {
         let (sp, cp) = self.lat.sin_cos();
         let (sl, cl) = self.lon.sin_cos();
-        Vec3::new(cp * cl, sp, cp * sl)
+        Vec3::new(cp * cl, sp, -cp * sl)
     }
 
     /// 目标点在空间里的位置：永远在球面上（球面方向 × R）。
@@ -539,7 +539,7 @@ fn wrap_pi(rad: f32) -> f32 {
 #[inline]
 fn lat_lon_of(dir: Vec3) -> (f32, f32) {
     let d = dir.normalize_or_zero();
-    (d.z.atan2(d.x), d.y.clamp(-1.0, 1.0).asin())
+    ((-d.z).atan2(d.x), d.y.clamp(-1.0, 1.0).asin())
 }
 
 /// 给定球面方向的任意单位切向量。
@@ -1327,7 +1327,9 @@ mod tests {
                 continue; // 背向相机，会被星球自身遮挡
             }
             visible += 1;
-            let (s0, t0, d) = (-0.5, -0.5, 0.2);
+            // 取面中心附近的小片：面中心朝向相机，patch 才一定在正面
+            // （取角点会落到球背面，局部法线・视线变号，绕序随之翻转）。
+            let (s0, t0, d) = (0.0, 0.0, 0.2);
             let a = project(dir_from_face_st(face, s0, t0) * cam.planet_radius);
             let b = project(dir_from_face_st(face, s0 + d, t0) * cam.planet_radius);
             let c = project(dir_from_face_st(face, s0, t0 + d) * cam.planet_radius);
@@ -1339,7 +1341,7 @@ mod tests {
         assert!(visible >= 1, "相机没看到任何面？");
         let first = signs[0].1;
         for (face, s) in &signs {
-            assert_eq!(*s, first, "{face:?} 与 {:?} 绕序相反", signs[0].0);
+            assert_eq!(*s, first, "{face:?} 与 {:?} 绕序相反: {signs:?}", signs[0].0);
         }
     }
 }
