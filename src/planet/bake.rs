@@ -57,6 +57,38 @@ pub fn bake_heights(field: &HeightField, grid: EquirectGrid) -> Vec<f32> {
     out
 }
 
+/// 小地图预览：把高度场烘焙成 2:1 彩色经纬缩略图（RGBA8，行优先）。
+///
+/// 与导出彩色图同一套调色板（`material::albedo`），只是尺寸小、不烧河网。
+pub fn preview_rgba(
+    field: &HeightField,
+    width: u32,
+    sea_level_m: f32,
+    planet_radius_m: f32,
+) -> Vec<u8> {
+    let grid = EquirectGrid::from_width(width.max(2));
+    let heights = bake_heights(field, grid);
+    let w = grid.width as usize;
+    let h = grid.height as usize;
+    let mut out = vec![0u8; w * h * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let dir = grid.dir_at(x as u32, y as u32);
+            let n = normal_at(&heights, grid, x as u32, y as u32, planet_radius_m);
+            let slope = slope01(n, dir);
+            let c = crate::planet::material::albedo(
+                heights[y * w + x],
+                sea_level_m,
+                slope,
+                dir,
+            );
+            let rgb = crate::planet::material::to_rgb8(c);
+            row[x * 4..x * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+    });
+    out
+}
+
 /// 米制高度 -> 量化值。量程必须与源高度场一致，否则导出值无法回灌。
 pub fn quantize(heights: &[f32], range: HeightRange) -> Vec<u16> {
     let mut out = vec![0u16; heights.len()];
@@ -290,6 +322,31 @@ mod tests {
                 "{h} -> {qq} -> {back}"
             );
         }
+    }
+
+    #[test]
+    fn preview_rgba_is_a_2_to_1_opaque_thumbnail() {
+        let res = 16;
+        let mut f = HeightField::new(res, 4);
+        for face in Face::ALL {
+            for y in 0..res {
+                for x in 0..res {
+                    let d = crate::planet::cube::dir_from_texel(face, x as i32, y as i32, res);
+                    let h = if d.y > 0.0 { 800.0 } else { -2500.0 };
+                    f.face_mut(face)
+                        .set(x as i32, y as i32, HeightRange::DEFAULT.to_u16(h));
+                }
+            }
+        }
+        let rgba = preview_rgba(&f, 64, 0.0, 6_371_000.0);
+        assert_eq!(rgba.len(), 64 * 32 * 4);
+        assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+        // 北半球中低纬行是陆地色（绿 > 蓝），南半球中纬行是海洋色（蓝 > 绿）。
+        let row = 64 * 4;
+        let top = &rgba[12 * row..12 * row + 4];
+        let bottom = &rgba[22 * row..22 * row + 4];
+        assert!(top[1] > top[2], "北半球陆地行应为绿色调: {top:?}");
+        assert!(bottom[2] > bottom[1], "南半球海洋行应为蓝色调: {bottom:?}");
     }
 
     #[test]

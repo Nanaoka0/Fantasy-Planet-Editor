@@ -79,6 +79,8 @@ pub struct Editor {
     pub view_dirty: bool,
     /// 请求重新生成地形（每帧开头消费）。
     pub regenerate: bool,
+    /// 是否打开「生成选项」窗口（只有窗口里的确认按钮会置 `regenerate`）。
+    pub show_generation_options: bool,
     /// 请求重置视角。
     pub reset_view: bool,
     /// 请求回正：俯仰归零、正北朝上（位置不变）。
@@ -132,6 +134,7 @@ impl Default for Editor {
             view_focal_mm: crate::render::camera::DEFAULT_FOCAL_MM,
             view_dirty: false,
             regenerate: false,
+            show_generation_options: false,
             reset_view: false,
             reset_north: false,
             undo_requested: false,

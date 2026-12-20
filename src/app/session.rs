@@ -88,6 +88,8 @@ pub struct Session {
     /// 用 `Arc` 是为了让导出线程持有一份只读快照：导出期间不复制 800 MB，
     /// 也不加锁——主线程只是**禁止编辑**，读取（拾取/光标）仍然并发安全。
     heights: Arc<HeightField>,
+    /// 右上角小地图纹理（2:1 彩色经纬缩略图，每次生成后刷新）。
+    minimap: Option<egui::TextureHandle>,
     /// 当前地形的河网矢量（§4.6：独立于高度图保存，导出时烧进彩色贴图）。
     rivers: RiverNetwork,
     /// 正在运行的导出任务；`None` 表示没有导出。
@@ -192,6 +194,7 @@ impl Session {
                 crate::DEFAULT_HALO,
                 HeightRange::DEFAULT,
             )),
+            minimap: None,
             rivers: RiverNetwork::default(),
             export_rx: None,
             painting: false,
@@ -303,6 +306,7 @@ impl Session {
             .set_all_meters(&generated.faces);
         self.planet.upload(device, queue, res, &generated.faces);
 
+        self.update_minimap(editor);
         self.rivers = generated.rivers;
         editor.gen_on_gpu = gpu_ready;
         editor.river_edges = self.rivers.edges.len();
@@ -324,6 +328,29 @@ impl Session {
             self.rivers.node_dirs.len(),
             self.rivers.edges.len(),
         );
+    }
+
+    /// 用当前 CPU 权威高度场刷新右上角小地图纹理（2:1 彩色缩略图）。
+    fn update_minimap(&mut self, editor: &Editor) {
+        const MAP_W: u32 = 384;
+        const MAP_H: u32 = MAP_W / 2;
+        let rgba = crate::planet::bake::preview_rgba(
+            &self.heights,
+            MAP_W,
+            editor.sea_level_m,
+            editor.planet_radius_m,
+        );
+        let image = egui::ColorImage::from_rgba_unmultiplied([MAP_W as usize, MAP_H as usize], &rgba);
+        match &mut self.minimap {
+            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.minimap = Some(self.egui_ctx.load_texture(
+                    "minimap",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
     }
 
     /// 把高度纹理读回 CPU（六个面，米）。
@@ -960,9 +987,10 @@ impl Session {
 
         let raw_input = self.egui_state.take_egui_input(&self.window);
 
+        let minimap = self.minimap.as_ref();
         let mut full_output = self
             .egui_ctx
-            .run_ui(raw_input, |root| ui::draw_ui(root, lang, editor));
+            .run_ui(raw_input, |root| ui::draw_ui(root, lang, editor, minimap));
 
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);

@@ -7,21 +7,39 @@ use crate::app::editor::{Editor, Tool};
 use crate::i18n::Lang;
 use crate::planet::bake::ExportPreset;
 
-/// 绘制整个界面（顶栏 / 左侧工具栏 / 右侧星球参数 / 底部状态栏）。
-pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
+/// 绘制整个界面（顶栏 / 左侧工具栏 / 右侧视角与导出 / 底部状态栏 / 小地图）。
+pub fn draw_ui(
+    root: &mut egui::Ui,
+    lang: &Lang,
+    editor: &mut Editor,
+    minimap: Option<&egui::TextureHandle>,
+) {
     // 导出过程中禁用一切会写高度场的按钮（后台线程正持有只读快照）。
     let export_busy = editor.export_running || editor.export_requested;
+    let ctx = root.ctx().clone();
     egui::Panel::top("topbar").show(root, |ui| {
         ui.horizontal(|ui| {
             ui.heading(lang.t("app.title"));
             ui.label(lang.t("app.subtitle"));
             ui.separator();
-            if ui
-                .add_enabled(!export_busy, egui::Button::new(lang.t("action.generate")))
-                .clicked()
-            {
-                editor.regenerate = true;
-            }
+            // 生成选项放进顶栏的「生成」菜单；窗口里点确认才会生成。
+            // MenuBar 会占满可用宽度，必须放进固定宽度的子区域，否则后面的
+            // 顶栏按钮会被挤到窗口外。
+            ui.allocate_ui_with_layout(
+                egui::vec2(88.0, ui.available_height()),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        ui.menu_button(lang.t("menu.generate"), |ui| {
+                            if ui.button(lang.t("menu.generate_options")).clicked() {
+                                editor.show_generation_options = true;
+                                ui.close();
+                            }
+                        });
+                    });
+                },
+            );
+            ui.separator();
             if ui
                 .add_enabled(!export_busy, egui::Button::new(lang.t("action.export")))
                 .on_hover_text(lang.t("export.hint"))
@@ -188,94 +206,7 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
     });
 
     egui::Panel::right("planet").show(root, |ui| {
-        ui.heading(lang.t("panel.planet"));
         ui.add_space(4.0);
-
-        ui.label(lang.t("planet.radius"));
-        ui.add(
-            egui::Slider::new(&mut editor.planet_radius_m, 100_000.0..=20_000_000.0)
-                .logarithmic(true)
-                .suffix(" m"),
-        );
-
-        ui.label(lang.t("planet.sea_level"));
-        ui.add(egui::Slider::new(&mut editor.sea_level_m, -4_000.0..=4_000.0).suffix(" m"));
-
-        ui.label(lang.t("planet.land_fraction"));
-        ui.add(
-            egui::Slider::new(&mut editor.land_fraction, 0.05..=0.95)
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-        );
-
-        ui.label(lang.t("planet.mountain_amount"));
-        ui.add(egui::Slider::new(&mut editor.mountain_amount, 0.0..=1.5));
-
-        ui.label(lang.t("planet.kind"));
-        egui::ComboBox::from_id_salt("planet_kind")
-            .selected_text(lang.t(editor.planet_kind.label_key()))
-            .show_ui(ui, |ui| {
-                for kind in crate::gen::terrain::PlanetKind::ALL {
-                    if ui
-                        .selectable_value(&mut editor.planet_kind, kind, lang.t(kind.label_key()))
-                        .changed()
-                    {
-                        editor.regenerate = true;
-                    }
-                }
-            });
-
-        if editor.planet_kind == crate::gen::terrain::PlanetKind::Continents {
-            ui.label(lang.t("planet.continent_count"));
-            let resp = ui.add(
-                egui::Slider::new(
-                    &mut editor.continent_count,
-                    crate::gen::terrain::MIN_CONTINENT_COUNT
-                        ..=crate::gen::terrain::MAX_CONTINENT_COUNT,
-                )
-                .integer(),
-            );
-            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                editor.regenerate = true;
-            }
-        }
-
-        ui.separator();
-        ui.label(lang.t("planet.display_res"));
-        egui::ComboBox::from_id_salt("display_res")
-            .selected_text(format!("{}²", editor.display_res))
-            .show_ui(ui, |ui| {
-                for res in [256u32, 384, 512, 768, 1024, 2048] {
-                    if ui
-                        .selectable_value(&mut editor.display_res, res, format!("{res}²"))
-                        .changed()
-                    {
-                        editor.regenerate = true;
-                    }
-                }
-            });
-
-        if ui
-            .checkbox(&mut editor.use_gpu, lang.t("planet.use_gpu"))
-            .changed()
-        {
-            editor.regenerate = true;
-        }
-
-        ui.label(lang.t("planet.seed"));
-        ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(&mut editor.seed).speed(1.0));
-            if ui
-                .add_enabled(
-                    !export_busy,
-                    egui::Button::new(lang.t("planet.regenerate")),
-                )
-                .clicked()
-            {
-                editor.regenerate = true;
-            }
-        });
-
-        ui.separator();
         ui.heading(lang.t("view.title"));
         ui.add_space(4.0);
 
@@ -402,6 +333,109 @@ pub fn draw_ui(root: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
             ui.small(format!("{}: {}", lang.t("export.output"), r.dir));
         }
     });
+
+    // 生成选项窗口：调整参数不触发任何重新生成，只有「确认生成」才置位。
+    let mut show_options = editor.show_generation_options;
+    let mut close_options = false;
+    egui::Window::new(lang.t("gen.window.title"))
+        .open(&mut show_options)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(340.0)
+        .show(&ctx, |ui| {
+            ui.label(lang.t("planet.radius"));
+            ui.add(
+                egui::Slider::new(&mut editor.planet_radius_m, 100_000.0..=20_000_000.0)
+                    .logarithmic(true)
+                    .suffix(" m"),
+            );
+            ui.label(lang.t("planet.sea_level"));
+            ui.add(egui::Slider::new(&mut editor.sea_level_m, -4_000.0..=4_000.0).suffix(" m"));
+            ui.label(lang.t("planet.land_fraction"));
+            ui.add(
+                egui::Slider::new(&mut editor.land_fraction, 0.05..=0.95)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            );
+            ui.label(lang.t("planet.mountain_amount"));
+            ui.add(egui::Slider::new(&mut editor.mountain_amount, 0.0..=1.5));
+
+            ui.label(lang.t("planet.kind"));
+            egui::ComboBox::from_id_salt("planet_kind")
+                .selected_text(lang.t(editor.planet_kind.label_key()))
+                .show_ui(ui, |ui| {
+                    for kind in crate::gen::terrain::PlanetKind::ALL {
+                        ui.selectable_value(
+                            &mut editor.planet_kind,
+                            kind,
+                            lang.t(kind.label_key()),
+                        );
+                    }
+                });
+            if editor.planet_kind == crate::gen::terrain::PlanetKind::Continents {
+                ui.label(lang.t("planet.continent_count"));
+                ui.add(
+                    egui::Slider::new(
+                        &mut editor.continent_count,
+                        crate::gen::terrain::MIN_CONTINENT_COUNT
+                            ..=crate::gen::terrain::MAX_CONTINENT_COUNT,
+                    )
+                    .integer(),
+                );
+            }
+
+            ui.separator();
+            ui.label(lang.t("planet.display_res"));
+            egui::ComboBox::from_id_salt("display_res")
+                .selected_text(format!("{}²", editor.display_res))
+                .show_ui(ui, |ui| {
+                    for res in [256u32, 384, 512, 768, 1024, 2048] {
+                        ui.selectable_value(&mut editor.display_res, res, format!("{res}²"));
+                    }
+                });
+            ui.checkbox(&mut editor.use_gpu, lang.t("planet.use_gpu"));
+            ui.label(lang.t("planet.seed"));
+            ui.add(egui::DragValue::new(&mut editor.seed).speed(1.0));
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(lang.t("gen.cancel")).clicked() {
+                    close_options = true;
+                }
+                if ui
+                    .add_enabled(!export_busy, egui::Button::new(lang.t("gen.confirm")))
+                    .clicked()
+                {
+                    editor.regenerate = true;
+                    close_options = true;
+                }
+            });
+        });
+    editor.show_generation_options = show_options && !close_options;
+
+    // 视口右上角的小地图（2:1 彩色经纬缩略图）。
+    if let Some(tex) = minimap {
+        let viewport = root.available_rect_before_wrap();
+        let map_w = 280.0f32;
+        let map_h = map_w * 0.5;
+        let margin = 10.0;
+        egui::Area::new(egui::Id::unique("minimap_overlay"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(viewport.right_top() + egui::vec2(-map_w - margin - 8.0, margin))
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(8, 12, 16, 190))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(86, 102, 114)))
+                    .inner_margin(4.0)
+                    .corner_radius(4.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            tex.id(),
+                            egui::vec2(map_w, map_h),
+                        )));
+                    });
+            });
+    }
 }
 
 /// 给 egui 挂一个中文字体作为回退。

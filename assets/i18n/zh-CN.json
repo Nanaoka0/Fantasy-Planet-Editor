@@ -38,6 +38,11 @@
   "planet.use_gpu": "GPU 生成",
   "planet.regenerate": "重新生成",
   "planet.seed": "随机种子",
+  "menu.generate": "生成",
+  "menu.generate_options": "生成选项",
+  "gen.window.title": "生成选项",
+  "gen.confirm": "确认生成",
+  "gen.cancel": "取消",
 
   "view.title": "视角",
   "view.longitude": "经度",

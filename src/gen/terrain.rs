@@ -159,10 +159,54 @@ fn continent_center(i: u32, n: u32, seed: u32) -> Vec3 {
     Vec3::new(p1.x, p1.y * ct - p1.z * st, p1.y * st + p1.z * ct)
 }
 
+/// 单块大陆的形状掩膜（0..1）：在 `c` 的切平面上用椭圆坐标计算，
+/// 长/短轴比、长轴方向与沿长轴偏移的次级叶都由种子决定，
+/// 因此大陆是拉长 / 梨形 / 不规则轮廓，而不是正圆。
+/// `shape_dir` 是加入小尺度扭曲后的采样方向。
+/// 与 `terrain_gen.wgsl` 的 `continent_mask` 逐项对应。
+fn continent_mask(shape_dir: Vec3, i: u32, n: u32, seed: u32) -> f32 {
+    let c = continent_center(i, n, seed);
+    let w = shape_dir.dot(c);
+    if w <= 0.0 {
+        return 0.0;
+    }
+    let helper = if c.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let t1 = c.cross(helper).normalize();
+    let t2 = c.cross(t1);
+    let theta = hash01(hash3(i as i32, 24, 0, seed)) * TAU;
+    let (st, ct) = theta.sin_cos();
+    let e1 = t1 * ct + t2 * st;
+    let e2 = t2 * ct - t1 * st;
+    let u = shape_dir.dot(e1);
+    let v = shape_dir.dot(e2);
+
+    let r_base = 0.42 * (4.0 * PI / n.max(1) as f32).sqrt();
+    let vary = 0.80 + 0.40 * hash01(hash3(i as i32, 23, 0, seed));
+    let elong = 1.25 + 0.55 * hash01(hash3(i as i32, 25, 0, seed));
+    let rx = (r_base * vary * elong).min(1.20);
+    let ry = (r_base * vary * (0.90 - 0.18 * hash01(hash3(i as i32, 26, 0, seed)))).min(1.05);
+
+    let m = (-((u / rx) * (u / rx) + (v / ry) * (v / ry))).exp();
+
+    // 沿长轴偏移的次级叶 → 梨形 / 哑铃形。
+    let sign = if hash01(hash3(i as i32, 27, 0, seed)) < 0.5 {
+        -1.0
+    } else {
+        1.0
+    };
+    let off = sign * rx * (0.55 + 0.20 * hash01(hash3(i as i32, 28, 0, seed)));
+    let u2 = u - off;
+    let rx2 = rx * (0.50 + 0.15 * hash01(hash3(i as i32, 29, 0, seed)));
+    let ry2 = ry * (0.85 + 0.20 * hash01(hash3(i as i32, 30, 0, seed)));
+    let m2 = (-((u2 / rx2) * (u2 / rx2) + (v / ry2) * (v / ry2))).exp();
+    // 靠近背面（w→0）平滑淡出，避免在切平面边界被硬切成直线海岸。
+    m.max(m2) * smoothstep(0.0, 0.35, w)
+}
+
 /// 用已经算好的域扭曲坐标求「大陆场」（未减阈值）：越大越像陆地内部。
 ///
-/// - 大陆形：N 个高斯大陆掩膜取最大值 + 噪声扰动海岸线；
-/// - 盘古大陆：单个更大的高斯掩膜 + 更强的低频噪声扰动；
+/// - 大陆形：N 个拉长的不规则大陆掩膜取最大值 + 噪声扰动海岸线；
+/// - 盘古大陆：单个更大的不规则超级大陆掩膜 + 更强的低频噪声扰动；
 /// - 群岛形：高频 fBm 与脊状噪声叠加，阈值切出海面上大量岛屿与岛弧。
 fn continent_field_warped(
     noise: &Perlin3,
@@ -205,7 +249,6 @@ fn continent_field_warped(
             };
             let freq = if pangaea { 0.85 * s } else { s };
             let amp = if pangaea { 0.42 } else { 0.26 };
-            let r_scale = if pangaea { 1.15 } else { 1.0 };
             let base = fbm(
                 noise,
                 warped * freq,
@@ -215,19 +258,11 @@ fn continent_field_warped(
                     gain: 0.5,
                 },
             );
-            let r_base = 0.42 * (4.0 * PI / n as f32).sqrt() * r_scale;
+            // 掩膜本身也吃一部分域扭曲：海岸线不再是光滑圆锥 / 椭圆。
+            let shape_dir = (dir + (warped - dir) * 0.35).normalize_or_zero();
             let mut mask = 0.0f32;
             for i in 0..n {
-                let c = continent_center(i, n, params.seed);
-                let ang = dir.dot(c).clamp(-1.0, 1.0).acos();
-                let vary = if pangaea {
-                    1.0
-                } else {
-                    0.8 + 0.4 * hash01(hash3(i as i32, 23, 0, params.seed))
-                };
-                let r = r_base * vary;
-                let t = ang / r;
-                let m = (-(t * t)).exp();
+                let m = continent_mask(shape_dir, i, n, params.seed);
                 if m > mask {
                     mask = m;
                 }
@@ -683,6 +718,57 @@ mod tests {
                 );
                 assert!(h > 0.0, "n={n} i={i} 大陆中心高度应高于海平面: {h} m");
             }
+        }
+    }
+
+    #[test]
+    fn continents_are_not_circular() {
+        // 从每块大陆的球心沿 72 个方位角向外走，测到海岸线的角半径：
+        // 正圆（或轻微扰动的圆）各方向半径几乎相同；拉长/梨形/不规则大陆
+        // 的半径离散度（标准差 / 均值）必须明显大于圆。
+        let p = TerrainParams::default();
+        let noise = Perlin3::new(p.seed);
+        let threshold = calibrate_land_threshold(&p);
+        let n = p
+            .continent_count
+            .clamp(MIN_CONTINENT_COUNT, MAX_CONTINENT_COUNT);
+        for i in 0..n {
+            let c = continent_center(i, n, p.seed);
+            let helper = if c.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+            let t1 = c.cross(helper).normalize();
+            let t2 = c.cross(t1);
+            let mut radii = Vec::new();
+            for k in 0..72 {
+                let phi = k as f32 / 72.0 * TAU;
+                let tangent = t1 * phi.cos() + t2 * phi.sin();
+                let mut boundary = 0.0f32;
+                for step in 1..=320 {
+                    let theta = step as f32 * 0.005;
+                    let dir = (c * theta.cos() + tangent * theta.sin()).normalize();
+                    if continent_field(&noise, dir, &p) <= threshold {
+                        boundary = theta;
+                        break;
+                    }
+                }
+                if boundary > 0.0 {
+                    radii.push(boundary);
+                }
+            }
+            assert!(radii.len() > 40, "大陆 {i} 采样半径太少: {}", radii.len());
+            let mean = radii.iter().sum::<f32>() / radii.len() as f32;
+            let var = radii.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / radii.len() as f32;
+            let cv = var.sqrt() / mean.max(1e-6);
+            let min = radii.iter().cloned().fold(f32::MAX, f32::min);
+            let max = radii.iter().cloned().fold(f32::MIN, f32::max);
+            println!(
+                "大陆 {i}: 平均半径 {mean:.3} rad，变异系数 {cv:.3}，max/min {:.2}",
+                max / min
+            );
+            assert!(
+                cv > 0.16,
+                "大陆 {i} 轮廓太接近圆形: 变异系数 {cv:.3}（max/min {:.2}）",
+                max / min
+            );
         }
     }
 

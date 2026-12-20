@@ -344,6 +344,44 @@ fn continent_center(i_in: u32, n_in: u32, seed: u32) -> vec3<f32> {
     return vec3<f32>(p1.x, p1.y * ct - p1.z * st_, p1.y * st_ + p1.z * ct);
 }
 
+/// 单块大陆的形状掩膜：切平面椭圆 + 沿长轴偏移的次级叶，轮廓不规则。
+/// 对应 Rust `terrain::continent_mask`。
+fn continent_mask(shape_dir: vec3<f32>, i: u32, n: u32, seed: u32) -> f32 {
+    let c = continent_center(i, n, seed);
+    let w = dot(shape_dir, c);
+    if (w <= 0.0) {
+        return 0.0;
+    }
+    let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(c.x) < 0.9);
+    let t1 = normalize(cross(c, helper));
+    let t2 = cross(c, t1);
+    let theta = hash01(hash3(i32(i), 24, 0, seed)) * TAU;
+    let st_ = sin(theta);
+    let ct = cos(theta);
+    let e1 = t1 * ct + t2 * st_;
+    let e2 = t2 * ct - t1 * st_;
+    let uu = dot(shape_dir, e1);
+    let vv = dot(shape_dir, e2);
+
+    let nf = f32(max(n, 1u));
+    let r_base = 0.42 * sqrt(4.0 * PI / nf);
+    let vary = 0.80 + 0.40 * hash01(hash3(i32(i), 23, 0, seed));
+    let elong = 1.25 + 0.55 * hash01(hash3(i32(i), 25, 0, seed));
+    let rx = min(r_base * vary * elong, 1.20);
+    let ry = min(r_base * vary * (0.90 - 0.18 * hash01(hash3(i32(i), 26, 0, seed))), 1.05);
+
+    let m = exp(-((uu / rx) * (uu / rx) + (vv / ry) * (vv / ry)));
+
+    let sign_ = select(-1.0, 1.0, hash01(hash3(i32(i), 27, 0, seed)) >= 0.5);
+    let off = sign_ * rx * (0.55 + 0.20 * hash01(hash3(i32(i), 28, 0, seed)));
+    let u2 = uu - off;
+    let rx2 = rx * (0.50 + 0.15 * hash01(hash3(i32(i), 29, 0, seed)));
+    let ry2 = ry * (0.85 + 0.20 * hash01(hash3(i32(i), 30, 0, seed)));
+    let m2 = exp(-((u2 / rx2) * (u2 / rx2) + (vv / ry2) * (vv / ry2)));
+    // 靠近背面（w→0）平滑淡出，避免在切平面边界被硬切成直线海岸。
+    return max(m, m2) * smoothstep01(0.0, 0.35, w);
+}
+
 /// 大陆场（未减阈值）。对应 Rust `terrain::continent_field_warped`。
 fn continent_field(warped: vec3<f32>, dir: vec3<f32>) -> f32 {
     let s = u.continent_scale;
@@ -360,20 +398,11 @@ fn continent_field(warped: vec3<f32>, dir: vec3<f32>) -> f32 {
     }
     let freq = select(s, 0.85 * s, pangaea);
     let amp = select(0.26, 0.42, pangaea);
-    let r_scale = select(1.0, 1.15, pangaea);
     let base = fbm(warped * freq, 6u, 2.0, 0.5);
-    let r_base = 0.42 * sqrt(4.0 * PI / f32(n)) * r_scale;
+    let shape_dir = normalize(dir + (warped - dir) * 0.35);
     var mask = 0.0;
     for (var i = 0u; i < n; i = i + 1u) {
-        let c = continent_center(i, n, u.seed);
-        let ang = acos(clamp(dot(dir, c), -1.0, 1.0));
-        var vary = 1.0;
-        if (!pangaea) {
-            vary = 0.8 + 0.4 * hash01(hash3(i32(i), 23, 0, u.seed));
-        }
-        let r = r_base * vary;
-        let t = ang / r;
-        let m = exp(-(t * t));
+        let m = continent_mask(shape_dir, i, n, u.seed);
         if (m > mask) {
             mask = m;
         }

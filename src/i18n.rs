@@ -123,6 +123,11 @@ mod tests {
             "planet.use_gpu",
             "planet.regenerate",
             "planet.seed",
+            "menu.generate",
+            "menu.generate_options",
+            "gen.window.title",
+            "gen.confirm",
+            "gen.cancel",
         ] {
             assert!(lang.has(key), "缺少必需键: {key}");
         }
