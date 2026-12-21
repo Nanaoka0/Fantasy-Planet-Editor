@@ -1,4 +1,8 @@
-//! 自动生成管线：基础合成 → 侵蚀 → 水文/河网 → 河流 U 形下切 → 气候 → 显示分辨率。
+//! 自动生成管线（两步）：
+//! 1. **地形生成**：基础合成 → 坡面侵蚀 → 气候 → 显示分辨率（不含河流下切）；
+//! 2. **河流生成**：水文分析 → 按流量迭代下切/淤积（受基准面约束）→ 更新河网。
+//!
+//! 两步可以独立触发；界面里「生成地形」与「生成河流」各是一步操作、各自撤销。
 //!
 //! 严格遵守 §4.3「生成分辨率与显示分辨率分离」：
 //! - 板块 / 侵蚀 / 水文 / 气候在 `core_res = min(res, MAX_CORE_RES)`（≤ 2048²/面）上跑；
@@ -14,7 +18,7 @@ use glam::Vec3;
 use crate::gen::climate::{self, ClimateMap};
 use crate::gen::erosion::{self, ErosionParams};
 use crate::gen::field::resample_faces;
-use crate::gen::hydrology::{self, HydrologyParams, RiverCarveParams, RiverNetwork};
+use crate::gen::hydrology::{self, RiverNetwork, RiverSimParams, RiverSimResult};
 use crate::gen::terrain::{self, smoothstep, TerrainParams};
 use crate::planet::cube::{dir_from_texel, Face};
 use crate::planet::noise::{fbm, Fbm, Perlin3};
@@ -53,20 +57,64 @@ pub struct GeneratedPlanet {
     pub timings: GenTimings,
 }
 
-/// 一键生成（CPU 全管线）。`res` 是显示分辨率，物理过程自动限制在 [`MAX_CORE_RES`]。
-pub fn generate(res: u32, params: &TerrainParams) -> GeneratedPlanet {
-    generate_with_limit(res, MAX_CORE_RES, params, None)
+/// 只生成地形（第一步）：基础合成 → 坡面侵蚀 → 气候 → 显示分辨率。
+/// 不包含河流下切，河网为空；需要河流时再调用 [`simulate_rivers_on_display`]。
+pub fn generate_terrain(res: u32, params: &TerrainParams) -> GeneratedPlanet {
+    generate_terrain_with_limit(res, MAX_CORE_RES, params, None)
 }
 
-/// 用调用方已经算好的基础高度（例如 GPU 合成结果）接上剩余管线。
-///
-/// `base` 必须是 `core_res²` 的六面基础地形；`core_res = min(res, MAX_CORE_RES)`。
+/// 用调用方已经算好的基础高度（例如 GPU 合成结果）只生成地形。
+pub fn generate_terrain_from_base(
+    res: u32,
+    base: Vec<Vec<f32>>,
+    params: &TerrainParams,
+) -> GeneratedPlanet {
+    generate_terrain_with_limit(res, MAX_CORE_RES, params, Some(base))
+}
+
+/// 一键生成（两步都跑：地形 + 默认参数的河流演化），主要供测试与旧调用点使用。
+pub fn generate(res: u32, params: &TerrainParams) -> GeneratedPlanet {
+    let mut g = generate_terrain_with_limit(res, MAX_CORE_RES, params, None);
+    let sim = RiverSimParams::default().scaled(params.radius_m);
+    let (river, ms) =
+        simulate_rivers_on_display(&mut g.faces, res, params.radius_m, params.sea_level, &sim);
+    g.rivers = river.network;
+    g.timings.hydrology_ms = ms;
+    g.timings.total_ms = g.timings.total_ms.max(g.timings.base_ms + g.timings.erosion_ms
+        + g.timings.climate_ms
+        + g.timings.upsample_ms
+        + ms);
+    g
+}
+
+/// 兼容旧入口：完整生成（地形 + 河流）。`base` 为 `None` 时在 `core_res` 上跑 CPU 基础合成。
 pub fn generate_from_base(res: u32, base: Vec<Vec<f32>>, params: &TerrainParams) -> GeneratedPlanet {
     generate_with_limit(res, MAX_CORE_RES, params, Some(base))
 }
 
-/// 内部入口：`base` 为 `None` 时在 `core_res` 上跑 CPU 基础合成。
+/// 兼容旧入口：完整生成（地形 + 河流）。
 pub fn generate_with_limit(
+    res: u32,
+    core_limit: u32,
+    params: &TerrainParams,
+    base: Option<Vec<Vec<f32>>>,
+) -> GeneratedPlanet {
+    let mut g = generate_terrain_with_limit(res, core_limit, params, base);
+    let sim = RiverSimParams::default().scaled(params.radius_m);
+    let (river, ms) =
+        simulate_rivers_on_display(&mut g.faces, g.res, params.radius_m, params.sea_level, &sim);
+    g.rivers = river.network;
+    g.timings.hydrology_ms = ms;
+    g.timings.total_ms = g.timings.base_ms
+        + g.timings.erosion_ms
+        + g.timings.climate_ms
+        + g.timings.upsample_ms
+        + ms;
+    g
+}
+
+/// 内部入口：`base` 为 `None` 时在 `core_res` 上跑 CPU 基础合成。
+pub fn generate_terrain_with_limit(
     res: u32,
     core_limit: u32,
     params: &TerrainParams,
@@ -98,41 +146,17 @@ pub fn generate_with_limit(
     };
     timings.base_ms = ms_since(t);
 
-    // --- 2. 水力侵蚀（rayon 分块 + 稀疏增量，确定性）---
+    // --- 2. 坡面水力侵蚀（rayon 分块 + 稀疏增量，确定性）---
     let t = Instant::now();
     erosion::erode_faces(&mut faces, core_res, params, &ErosionParams::default());
     timings.erosion_ms = ms_since(t);
 
-    // --- 3. 水文：Priority-Flood 填洼 → 汇流累积 → 河网矢量 ---
-    let t = Instant::now();
-    let hydro_params = HydrologyParams::default().scaled(params.radius_m);
-    let rivers = hydrology::analyze(
-        &faces,
-        core_res,
-        params.radius_m,
-        params.sea_level,
-        &hydro_params,
-    );
-    timings.hydrology_ms = ms_since(t);
-
-    // --- 4. 河流 U 形下切（按流量河宽，同一格取最大下切深度）---
-    let t = Instant::now();
-    hydrology::rasterize_rivers(
-        &mut faces,
-        core_res,
-        params.radius_m,
-        params.sea_level,
-        &rivers,
-        &RiverCarveParams::default(),
-    );
-    timings.carve_ms = ms_since(t);
-
-    // --- 5. 气候与生物群系（生成分辨率）---
+    // --- 3. 气候与生物群系（生成分辨率）---
     let t = Instant::now();
     let climate = climate::build_climate(&faces, core_res, params.sea_level, params.seed);
     timings.climate_ms = ms_since(t);
 
-    // --- 6. 显示分辨率：双线性升采样 + 无缝 3D 高频细节 ---
+    // --- 4. 显示分辨率：双线性升采样 + 无缝 3D 高频细节 ---
     let t = Instant::now();
     let display_faces = if res == core_res {
         faces
@@ -141,19 +165,62 @@ pub fn generate_with_limit(
         add_display_detail(up, res, params)
     };
     timings.upsample_ms = ms_since(t);
-
-    // 河宽随半径缩放、但节点方向与积累量都已确定；U 形谷已刻在 core 分辨率上，
-    // 升采样会随高度一起带到显示分辨率。
     timings.total_ms = ms_since(total_started);
 
     GeneratedPlanet {
         res,
         core_res,
         faces: display_faces,
-        rivers,
+        rivers: RiverNetwork::default(),
         climate,
         timings,
     }
+}
+
+/// 在显示分辨率高度图上跑一次河流演化（第二步，可独立重复触发）。
+///
+/// 物理模拟在 `core_res = min(res, MAX_CORE_RES)` 上运行；显示分辨率更高时
+/// 只把高度增量双线性升采样叠加到显示高度图（保留已叠加的高频细节）。
+/// 返回演化结果（含新河网）与模拟耗时（毫秒）。
+pub fn simulate_rivers_on_display(
+    faces: &mut [Vec<f32>],
+    res: u32,
+    radius_m: f32,
+    water_level: f32,
+    params: &RiverSimParams,
+) -> (RiverSimResult, f32) {
+    let started = Instant::now();
+    let res = res.max(2);
+    let core_res = res.min(MAX_CORE_RES);
+    let mut core = if core_res == res {
+        faces.to_vec()
+    } else {
+        resample_faces(faces, res, core_res)
+    };
+    let original_core = if core_res == res {
+        Vec::new()
+    } else {
+        core.clone()
+    };
+    let result = hydrology::simulate_rivers(&mut core, core_res, radius_m, water_level, params);
+    if core_res == res {
+        for (dst, src) in faces.iter_mut().zip(core) {
+            *dst = src;
+        }
+    } else {
+        let delta: Vec<Vec<f32>> = core
+            .iter()
+            .zip(&original_core)
+            .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x - y).collect())
+            .collect();
+        let up = resample_faces(&delta, core_res, res);
+        for (f, d) in faces.iter_mut().zip(up) {
+            for (h, dv) in f.iter_mut().zip(d) {
+                *h += dv;
+            }
+        }
+    }
+    (result, ms_since(started))
 }
 
 #[inline]
@@ -316,8 +383,8 @@ mod tests {
     #[test]
     fn display_detail_is_added_on_top_of_upsampling() {
         let p = TerrainParams::default();
-        let g = generate_with_limit(48, 24, &p, None);
-        let coarse = generate_with_limit(24, 24, &p, None);
+        let g = generate_terrain_with_limit(48, 24, &p, None);
+        let coarse = generate_terrain_with_limit(24, 24, &p, None);
         let up = resample_faces(&coarse.faces, 24, 48);
 
         let land_pairs = g

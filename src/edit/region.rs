@@ -420,6 +420,9 @@ mod tests {
             edges: vec![[0, 1], [1, 2], [2, 0], [3, 0]],
             width_m: vec![10.0, 20.0, 30.0, 40.0],
             flow_acc: vec![1.0, 2.0, 3.0, 4.0],
+            discharge_m3s: vec![1.0, 2.0, 3.0, 4.0],
+            incision_m: vec![0.0; 4],
+            deposition_m: vec![0.0; 4],
         };
         let removed = net.remove_inside(&m);
         assert_eq!(removed, 3, "与选区内节点相连的 3 条边都应删除");

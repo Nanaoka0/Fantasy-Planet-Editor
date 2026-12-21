@@ -142,5 +142,28 @@
 
   "hint.shift_invert": "按住 Shift 反向",
   "hint.scroll_zoom": "滚轮缩放",
-  "hint.right_drag": "右键拖动转球体（可过极点）· 中键拖动原地转相机（俯仰 + 摆头）"
+  "hint.right_drag": "右键拖动转球体（可过极点）· 中键拖动原地转相机（俯仰 + 摆头）",
+
+  "menu.river_options": "生成河流…",
+  "river.window.title": "河流生成（按流量演化）",
+  "river.hint": "地形与河流是两个独立步骤：这里按流量迭代模拟下切与淤积，河床受基准面约束，结果作为一步撤销。",
+  "river.preset": "演化预设",
+  "river.preset.youthful": "幼年期（下切强）",
+  "river.preset.mature": "壮年期（均衡）",
+  "river.preset.old": "老年期（淤积多）",
+  "river.precip": "降水 / 径流强度",
+  "river.runoff": "径流系数",
+  "river.discharge_exp": "流量指数（面积^指数）",
+  "river.climate": "按气候图空间分布降水",
+  "river.incision": "下切速率",
+  "river.deposition": "淤积速率",
+  "river.iterations": "迭代次数",
+  "river.max_incision": "单次最大下切",
+  "river.bank": "河谷宽度系数",
+  "river.base_level": "河床不低于海平面（基准面约束）",
+  "river.generate": "生成河流",
+  "river.ok": "河流生成完成",
+  "river.no_change": "河流没有造成可量化的地形变化",
+  "river.busy": "正在导出，稍后再生成河流",
+  "river.fail": "河流生成失败"
 }

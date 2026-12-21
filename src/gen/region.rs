@@ -617,6 +617,9 @@ pub fn filter_rivers_outside(
     edges: &mut Vec<[u32; 2]>,
     width_m: &mut Vec<f32>,
     flow_acc: &mut Vec<f32>,
+    discharge_m3s: &mut Vec<f32>,
+    incision_m: &mut Vec<f32>,
+    deposition_m: &mut Vec<f32>,
     mask: &RegionMask,
 ) -> usize {
     let old_n = node_dirs.len();
@@ -624,6 +627,9 @@ pub fn filter_rivers_outside(
     let mut new_dirs = Vec::with_capacity(old_n);
     let mut new_width = Vec::with_capacity(old_n);
     let mut new_acc = Vec::with_capacity(old_n);
+    let mut new_q = Vec::with_capacity(old_n);
+    let mut new_inc = Vec::with_capacity(old_n);
+    let mut new_dep = Vec::with_capacity(old_n);
     for i in 0..old_n {
         if mask.contains(node_dirs[i]) {
             remap.push(None);
@@ -633,6 +639,9 @@ pub fn filter_rivers_outside(
             new_dirs.push(node_dirs[i]);
             new_width.push(width_m.get(i).copied().unwrap_or(0.0));
             new_acc.push(flow_acc.get(i).copied().unwrap_or(0.0));
+            new_q.push(discharge_m3s.get(i).copied().unwrap_or(0.0));
+            new_inc.push(incision_m.get(i).copied().unwrap_or(0.0));
+            new_dep.push(deposition_m.get(i).copied().unwrap_or(0.0));
         }
     }
     let old_edges = edges.len();
@@ -648,6 +657,9 @@ pub fn filter_rivers_outside(
     *node_dirs = new_dirs;
     *width_m = new_width;
     *flow_acc = new_acc;
+    *discharge_m3s = new_q;
+    *incision_m = new_inc;
+    *deposition_m = new_dep;
     *edges = new_edges;
     old_edges.saturating_sub(edges.len())
 }
@@ -663,6 +675,9 @@ impl crate::gen::hydrology::RiverNetwork {
             &mut self.edges,
             &mut self.width_m,
             &mut self.flow_acc,
+            &mut self.discharge_m3s,
+            &mut self.incision_m,
+            &mut self.deposition_m,
             mask,
         )
     }

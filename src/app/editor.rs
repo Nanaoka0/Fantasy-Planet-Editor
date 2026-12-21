@@ -6,6 +6,7 @@
 use crate::edit::brush::Brush;
 use crate::edit::undo::UndoStack;
 pub use crate::edit::Tool;
+use crate::gen::hydrology::{RiverPreset, RiverSimParams};
 use crate::gen::region::RegionParams;
 use crate::gen::terrain::{
     PlanetKind, TerrainParams, DEFAULT_CONTINENT_COUNT, DEFAULT_LAND_FRACTION,
@@ -106,6 +107,17 @@ pub struct Editor {
     pub region_requested: bool,
     /// 最近一次区域操作的提示：`Some((成功, 文案))`。
     pub region_notice: Option<(bool, String)>,
+    // --- 河流生成（第二步：按流量迭代下切/淤积，可独立重复触发）---
+    /// 河流演化参数（流量/降水/下切/淤积/迭代/基准面）。
+    pub river_params: RiverSimParams,
+    /// 当前选中的演化预设（幼年/壮年/老年）。
+    pub river_preset: RiverPreset,
+    /// 是否打开「河流生成」窗口。
+    pub show_river_options: bool,
+    /// 请求执行一次河流生成（每帧开头消费）。
+    pub river_requested: bool,
+    /// 最近一次河流生成的提示：`Some((成功, 文案))`。
+    pub river_notice: Option<(bool, String)>,
     /// 请求重置视角。
     pub reset_view: bool,
     /// 请求回正：俯仰归零、正北朝上（位置不变）。
@@ -170,6 +182,11 @@ impl Default for Editor {
             region_params: RegionParams::default(),
             region_requested: false,
             region_notice: None,
+            river_params: RiverSimParams::default(),
+            river_preset: RiverPreset::Mature,
+            show_river_options: false,
+            river_requested: false,
+            river_notice: None,
             reset_view: false,
             reset_north: false,
             undo_requested: false,

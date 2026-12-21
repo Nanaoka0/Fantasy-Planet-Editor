@@ -10,11 +10,11 @@ use crate::app::editor::{Editor, ExportSummary};
 use crate::edit::apply::{apply_dab_recorded, DabStrength, StrokeCtx, NO_DIRTY};
 use crate::edit::brush::stroke_dabs;
 use crate::edit::region::apply_region;
+use crate::edit::river::apply_rivers;
 use crate::edit::undo::StrokeRecorder;
 use crate::export::{self, ExportOptions, ExportReport};
 use crate::gen::hydrology::RiverNetwork;
 use crate::gen::pipeline;
-use crate::gen::region::filter_rivers_outside;
 use crate::i18n::Lang;
 use crate::planet::cube::Face;
 use crate::planet::height::{DirtyRect, HeightField, HeightRange};
@@ -250,7 +250,11 @@ impl Session {
     /// （基础合成 → 侵蚀 → 水文/河网 → 河流 U 形下切 → 气候 → 显示分辨率）。
     ///
     /// GPU 只在「显示分辨率 ≤ 2048 且开关打开」时负责第一步基础合成；
-    /// 侵蚀、水文、气候固定走 CPU + rayon（见 `gen::pipeline`）。
+    /// 生成**地形**（第一步：基础合成 → 坡面侵蚀 → 气候 → 显示分辨率，不含河流下切）。
+    ///
+    /// GPU 只在「显示分辨率 ≤ 2048 且开关打开」时负责第一步基础合成；
+    /// 侵蚀、气候固定走 CPU + rayon（见 `gen::pipeline`）。
+    /// 河流由独立的 [`Session::run_rivers`] 触发，两步各自撤销。
     pub fn regenerate(&mut self, editor: &mut Editor) {
         // 导出线程正拿着旧高度场的只读快照：此时替换/编辑会踩到它。
         // 界面已经禁用了生成按钮，这里再兜一层。
@@ -309,11 +313,11 @@ impl Session {
         };
 
         let generated = match base {
-            Some(base) => pipeline::generate_from_base(res, base, &params),
-            None => pipeline::generate(res, &params),
+            Some(base) => pipeline::generate_terrain_from_base(res, base, &params),
+            None => pipeline::generate_terrain(res, &params),
         };
 
-        // CPU 权威高度场 + 渲染纹理都换成管线最终结果（侵蚀/河谷/升采样之后）。
+        // CPU 权威高度场 + 渲染纹理都换成管线最终结果（侵蚀/升采样之后，未刻河）。
         Arc::get_mut(&mut self.heights)
             .expect("导出期间已禁止 regenerate，Arc 应当独占")
             .set_all_meters(&generated.faces);
@@ -327,19 +331,15 @@ impl Session {
 
         let t = generated.timings;
         println!(
-            "[gen] 显示 {}² × 6 / 生成 {}² 用时 {:.1} ms（{}；基础 {:.0} / 侵蚀 {:.0} / 水文 {:.0} / 下切 {:.0} / 气候 {:.0} / 升采样 {:.0} ms；河网 {} 节点 {} 边）",
+            "[gen] 地形 显示 {}² × 6 / 生成 {}² 用时 {:.1} ms（{}；基础 {:.0} / 侵蚀 {:.0} / 气候 {:.0} / 升采样 {:.0} ms；未含河流，河网 0 边）",
             res,
             core_res,
             editor.gen_ms.unwrap(),
             if gpu_ready { "GPU 基础 + CPU 管线" } else { "CPU" },
             t.base_ms,
             t.erosion_ms,
-            t.hydrology_ms,
-            t.carve_ms,
             t.climate_ms,
             t.upsample_ms,
-            self.rivers.node_dirs.len(),
-            self.rivers.edges.len(),
         );
     }
 
@@ -579,13 +579,7 @@ impl Session {
         editor.undo.record(stroke);
 
         // 选区内的旧河网与新地形不再对应：删除选区内节点及相连河段。
-        let removed_edges = filter_rivers_outside(
-            &mut self.rivers.node_dirs,
-            &mut self.rivers.edges,
-            &mut self.rivers.width_m,
-            &mut self.rivers.flow_acc,
-            &mask,
-        );
+        let removed_edges = self.rivers.remove_inside(&mask);
         editor.river_edges = self.rivers.edges.len();
 
         let rects = applied.rects;
@@ -619,6 +613,84 @@ impl Session {
             format!(
                 "{} · {} texel · {:.0} ms",
                 lang.t("region.ok"),
+                applied.changed_texels,
+                ms
+            ),
+        ));
+        self.egui_ctx.request_repaint();
+    }
+
+    /// 执行一次河流生成（第二步）：按流量迭代下切/淤积，受基准面约束，作为一步撤销。
+    fn run_rivers(&mut self, editor: &mut Editor, lang: &Lang) {
+        editor.river_requested = false;
+        if self.export_rx.is_some() || editor.export_running {
+            editor.river_notice = Some((false, lang.t("river.busy").to_string()));
+            return;
+        }
+        let params = editor.river_params.scaled(editor.planet_radius_m);
+        let radius_m = editor.planet_radius_m;
+        let sea_level_m = editor.sea_level_m;
+        let started = Instant::now();
+        let Some(field) = Arc::get_mut(&mut self.heights) else {
+            editor.river_notice = Some((false, lang.t("river.busy").to_string()));
+            return;
+        };
+        let mut recorder = StrokeRecorder::new();
+        let applied = apply_rivers(field, &params, radius_m, sea_level_m, &mut recorder);
+        if applied.is_empty() {
+            editor.river_notice = Some((false, lang.t("river.no_change").to_string()));
+            return;
+        }
+        let stroke = recorder.finish();
+        editor.undo.record(stroke);
+        self.rivers = applied.network;
+        editor.river_edges = self.rivers.edges.len();
+
+        let rects = applied.rects;
+        let touched_faces = rects.iter().filter(|r| !r.is_empty()).count();
+        self.upload_rects(
+            rects
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (!r.is_empty()).then_some((Face::ALL[i], *r))),
+        );
+        self.update_minimap(editor);
+        self.verify_height_upload();
+
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        let max_q = self
+            .rivers
+            .discharge_m3s
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        let max_inc = self.rivers.incision_m.iter().cloned().fold(0.0f32, f32::max);
+        let max_dep = self
+            .rivers
+            .deposition_m
+            .iter()
+            .cloned()
+            .fold(0.0f32, f32::max);
+        println!(
+            "[river] 河网 {} 节点 {} 边 / 改动 {} texel / {} 个面 / 最大流量 {:.0} m³/s / 最大下切 {:.1} m / 最大淤积 {:.1} m / 迭代 {} / 预设 {:?} / 用时 {:.1} ms（模拟 {:.1} ms），撤销栈 {} 步",
+            self.rivers.node_dirs.len(),
+            self.rivers.edges.len(),
+            applied.changed_texels,
+            touched_faces,
+            max_q,
+            max_inc,
+            max_dep,
+            params.iterations,
+            editor.river_preset,
+            ms,
+            applied.sim_ms,
+            editor.undo.len(),
+        );
+        editor.river_notice = Some((
+            true,
+            format!(
+                "{} · {} texel · {:.0} ms",
+                lang.t("river.ok"),
                 applied.changed_texels,
                 ms
             ),
@@ -1003,6 +1075,21 @@ impl Session {
             self.run_region(editor, lang);
         }
 
+        // 河流生成（第二步）：按流量迭代下切/淤积，一步撤销。
+        if std::mem::take(&mut editor.river_requested) {
+            self.run_rivers(editor, lang);
+        }
+
+        // 自动化验证：`FPE_RIVER=1` 启动后自动执行一次河流生成（仅 debug 构建）。
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static RIVER_APPLIED: AtomicBool = AtomicBool::new(false);
+            if !RIVER_APPLIED.swap(true, Ordering::Relaxed) && demo_river_enabled() {
+                editor.river_requested = true;
+            }
+        }
+
         if std::mem::take(&mut editor.reset_view) {
             self.reset_camera(editor);
         }
@@ -1037,6 +1124,18 @@ impl Session {
                 }
                 if let Some(s) = strength {
                     editor.brush.strength = s;
+                }
+                if let Some(preset) = demo_river_preset() {
+                    preset.apply_to(&mut editor.river_params);
+                    editor.river_preset = preset;
+                }
+                if let Ok(open) = std::env::var("FPE_OPEN") {
+                    match open.as_str() {
+                        "river" => editor.show_river_options = true,
+                        "gen" => editor.show_generation_options = true,
+                        "palette" => editor.show_palette_editor = true,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1391,6 +1490,26 @@ impl Session {
         // egui 0.38 要求显式消费完增量，否则 TexturesDelta 的 Drop 会 panic
         full_output.textures_delta.clear();
     }
+}
+
+/// 读取 `FPE_RIVER=1`：启动后自动执行一次河流生成（仅 debug 构建）。
+#[cfg(debug_assertions)]
+fn demo_river_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FPE_RIVER").is_some())
+}
+
+/// 读取 `FPE_RIVER_PRESET=youthful|mature|old`：启动时套用一次河流预设。
+#[cfg(debug_assertions)]
+fn demo_river_preset() -> Option<crate::gen::hydrology::RiverPreset> {
+    use crate::gen::hydrology::RiverPreset;
+    static PRESET: std::sync::OnceLock<Option<RiverPreset>> = std::sync::OnceLock::new();
+    *PRESET.get_or_init(|| match std::env::var("FPE_RIVER_PRESET").ok()?.as_str() {
+        "youthful" => Some(RiverPreset::Youthful),
+        "mature" => Some(RiverPreset::Mature),
+        "old" => Some(RiverPreset::Old),
+        _ => None,
+    })
 }
 
 /// 读取 `FPE_EXPORT="宽度"`，启动后自动导出一次，用于自动化复验。

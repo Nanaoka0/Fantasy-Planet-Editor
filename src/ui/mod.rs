@@ -189,6 +189,10 @@ pub fn draw_ui(
                                 editor.show_generation_options = true;
                                 ui.close();
                             }
+                            if ui.button(lang.t("menu.river_options")).clicked() {
+                                editor.show_river_options = true;
+                                ui.close();
+                            }
                         });
                     });
                 },
@@ -587,6 +591,93 @@ pub fn draw_ui(
             });
         });
     editor.show_generation_options = show_options && !close_options;
+
+    // 河流生成窗口（第二步）：调整参数不触发模拟，只有「生成河流」才置位。
+    let mut show_river = editor.show_river_options;
+    let mut close_river = false;
+    egui::Window::new(lang.t("river.window.title"))
+        .open(&mut show_river)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(360.0)
+        .show(&ctx, |ui| {
+            use crate::gen::hydrology::RiverPreset;
+            ui.label(lang.t("river.hint"));
+            ui.separator();
+            ui.label(lang.t("river.preset"));
+            egui::ComboBox::from_id_salt("river_preset")
+                .selected_text(lang.t(editor.river_preset.label_key()))
+                .show_ui(ui, |ui| {
+                    for preset in RiverPreset::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut editor.river_preset,
+                                preset,
+                                lang.t(preset.label_key()),
+                            )
+                            .changed()
+                        {
+                            preset.apply_to(&mut editor.river_params);
+                        }
+                    }
+                });
+            ui.separator();
+            ui.label(lang.t("river.precip"));
+            ui.add(
+                egui::Slider::new(&mut editor.river_params.flow.precipitation_scale, 0.1..=5.0)
+                    .logarithmic(true),
+            );
+            ui.label(lang.t("river.runoff"));
+            ui.add(egui::Slider::new(&mut editor.river_params.flow.runoff, 0.05..=1.0));
+            ui.label(lang.t("river.discharge_exp"));
+            ui.add(egui::Slider::new(&mut editor.river_params.flow.discharge_exp, 0.5..=1.5));
+            ui.checkbox(
+                &mut editor.river_params.flow.use_climate,
+                lang.t("river.climate"),
+            );
+            ui.separator();
+            ui.label(lang.t("river.incision"));
+            ui.add(egui::Slider::new(&mut editor.river_params.incision_rate, 0.0..=1.0));
+            ui.label(lang.t("river.deposition"));
+            ui.add(egui::Slider::new(&mut editor.river_params.deposition_rate, 0.0..=1.0));
+            ui.label(lang.t("river.iterations"));
+            ui.add(
+                egui::Slider::new(&mut editor.river_params.iterations, 1..=20).integer(),
+            );
+            ui.label(lang.t("river.max_incision"));
+            ui.add(
+                egui::Slider::new(&mut editor.river_params.max_incision_m, 5.0..=300.0)
+                    .suffix(" m"),
+            );
+            ui.label(lang.t("river.bank"));
+            ui.add(egui::Slider::new(&mut editor.river_params.bank_ratio, 0.8..=4.0));
+            ui.checkbox(
+                &mut editor.river_params.respect_base_level,
+                lang.t("river.base_level"),
+            );
+            if let Some((ok, msg)) = &editor.river_notice {
+                let color = if *ok {
+                    egui::Color32::from_rgb(140, 210, 140)
+                } else {
+                    egui::Color32::from_rgb(230, 120, 110)
+                };
+                ui.colored_label(color, msg);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(lang.t("gen.cancel")).clicked() {
+                    close_river = true;
+                }
+                if ui
+                    .add_enabled(!export_busy, egui::Button::new(lang.t("river.generate")))
+                    .clicked()
+                {
+                    editor.river_requested = true;
+                    close_river = true;
+                }
+            });
+        });
+    editor.show_river_options = show_river && !close_river;
 
     // 分层设色编辑窗口：PS 风格渐变条。只改着色方案，绝不触发重新生成地形。
     let mut show_palette = editor.show_palette_editor;

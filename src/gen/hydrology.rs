@@ -16,10 +16,12 @@
 
 use glam::Vec3;
 
+use crate::gen::climate;
 use crate::gen::field::{
-    cell_dir, cell_parts, flatten, FastMap, DeltaMap,
+    cell_dir, cell_parts, flatten, sample_height, DeltaMap, FastMap,
 };
 use crate::planet::cube::{dir_from_texel, face_st_from_dir, faces_touched_by_cap, Face};
+use crate::planet::noise::Perlin3;
 
 /// 河网矢量（§4.6 的数据模型；节点是球面单位方向，边是有向的「上游 → 下游」）。
 #[derive(Clone, Debug, Default)]
@@ -32,6 +34,12 @@ pub struct RiverNetwork {
     pub width_m: Vec<f32>,
     /// 每个节点的汇流累积（格数，含自身）。
     pub flow_acc: Vec<f32>,
+    /// 每个节点的流量（m³/s），由汇水面积 × 降水/径流参数换算。
+    pub discharge_m3s: Vec<f32>,
+    /// 每个节点累计下切深度（米，非负）。
+    pub incision_m: Vec<f32>,
+    /// 每个节点累计淤积厚度（米，非负）。
+    pub deposition_m: Vec<f32>,
 }
 
 impl RiverNetwork {
@@ -93,7 +101,155 @@ impl HydrologyParams {
     }
 }
 
-/// 河流下切参数。
+/// 河流流量参数：决定每条河的流量（m³/s）与河宽。
+///
+/// 流量 = `汇水面积^流量指数 × 径流系数 × 降水强度 × 气候降水系数 / 年秒数`。
+/// 开启 `use_climate` 时按 `gen::climate::precipitation_at` 在节点处取空间降水，
+/// 否则全球用统一降水。
+#[derive(Clone, Copy, Debug)]
+pub struct RiverFlowParams {
+    /// 降水/径流强度倍率（整体缩放流量与河宽）。
+    pub precipitation_scale: f32,
+    /// 径流系数（0..1）：降水变成径流的比例。
+    pub runoff: f32,
+    /// 流量指数：`汇水面积^discharge_exp`。
+    pub discharge_exp: f32,
+    /// 是否按气候图（纬度雨带 + 雨影）空间分布降水。
+    pub use_climate: bool,
+    /// 气候噪声种子（决定空间降水的细节分布）。
+    pub climate_seed: u32,
+}
+
+impl Default for RiverFlowParams {
+    fn default() -> Self {
+        Self {
+            precipitation_scale: 1.0,
+            runoff: 0.35,
+            discharge_exp: 1.0,
+            use_climate: true,
+            climate_seed: 2026,
+        }
+    }
+}
+
+impl RiverFlowParams {
+    /// 基础年降水（米/年），乘上 `precipitation_scale` 与气候系数后换算成 m³/s。
+    pub const BASE_RAIN_M_PER_YEAR: f32 = 1.0;
+    pub const SECONDS_PER_YEAR: f32 = 365.25 * 24.0 * 3600.0;
+}
+
+/// 河流演化（下切 / 淤积）参数。
+#[derive(Clone, Copy, Debug)]
+pub struct RiverSimParams {
+    /// 流量模型。
+    pub flow: RiverFlowParams,
+    /// 下切速率（0..1，越大越接近单步最大下切）。
+    pub incision_rate: f32,
+    /// 淤积速率（0..1，越大越容易把搬运泥沙卸下）。
+    pub deposition_rate: f32,
+    /// 迭代次数：逐步逼近平衡剖面，而不是一步到位。
+    pub iterations: u32,
+    /// 单次迭代最大下切深度（米）。
+    pub max_incision_m: f32,
+    /// 河谷半宽 = max(河宽 × bank_ratio, 深度 × 边坡系数)，避免两岸成悬崖。
+    pub bank_ratio: f32,
+    /// 河谷最小角半径（格宽）。
+    pub min_cells_radius: f32,
+    /// 低于 `water_level_m - this` 的深海格不再下切/淤积。
+    pub ocean_skip_below_m: f32,
+    /// 河床不得低于海平面（局部基准面约束）。
+    pub respect_base_level: bool,
+    /// 基础河宽参数（复用旧 `HydrologyParams` 的河宽换算与成河阈值）。
+    pub hydrology: HydrologyParams,
+}
+
+impl Default for RiverSimParams {
+    fn default() -> Self {
+        Self {
+            flow: RiverFlowParams::default(),
+            incision_rate: 0.5,
+            deposition_rate: 0.35,
+            iterations: 6,
+            max_incision_m: 60.0,
+            bank_ratio: 1.6,
+            min_cells_radius: 0.85,
+            ocean_skip_below_m: 150.0,
+            respect_base_level: true,
+            hydrology: HydrologyParams::default(),
+        }
+    }
+}
+
+impl RiverSimParams {
+    /// 按星球半径缩放绝对长度参数（最小/最大河宽、最大下切深度）。
+    pub fn scaled(mut self, radius_m: f32) -> Self {
+        let k = (radius_m / 6_371_000.0).clamp(0.01, 100.0);
+        self.hydrology = self.hydrology.scaled(radius_m);
+        self.max_incision_m *= k;
+        self
+    }
+}
+
+/// 河流演化预设（幼年期 / 壮年期 / 老年期）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiverPreset {
+    Youthful,
+    Mature,
+    Old,
+}
+
+impl RiverPreset {
+    pub const ALL: [RiverPreset; 3] = [RiverPreset::Youthful, RiverPreset::Mature, RiverPreset::Old];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            RiverPreset::Youthful => "river.preset.youthful",
+            RiverPreset::Mature => "river.preset.mature",
+            RiverPreset::Old => "river.preset.old",
+        }
+    }
+
+    /// 把预设写入参数（保留当前的流量/气候设置，只改演化参数）。
+    pub fn apply_to(self, p: &mut RiverSimParams) {
+        match self {
+            RiverPreset::Youthful => {
+                p.incision_rate = 0.85;
+                p.deposition_rate = 0.15;
+                p.iterations = 10;
+                p.max_incision_m = 110.0;
+                p.bank_ratio = 1.25;
+            }
+            RiverPreset::Mature => {
+                p.incision_rate = 0.5;
+                p.deposition_rate = 0.35;
+                p.iterations = 6;
+                p.max_incision_m = 60.0;
+                p.bank_ratio = 1.6;
+            }
+            RiverPreset::Old => {
+                p.incision_rate = 0.18;
+                p.deposition_rate = 0.6;
+                p.iterations = 5;
+                p.max_incision_m = 30.0;
+                p.bank_ratio = 2.4;
+            }
+        }
+    }
+}
+
+/// 一次河流演化模拟的产物摘要。
+#[derive(Clone, Debug)]
+pub struct RiverSimResult {
+    /// 更新后的河网（含流量、下切/淤积量）。
+    pub network: RiverNetwork,
+    /// 被改动的 texel 数。
+    pub changed_texels: usize,
+    /// 全图总下切体积 / 总淤积体积（按米×格数近似，测试与日志用）。
+    pub eroded_cells_m: f64,
+    pub deposited_cells_m: f64,
+}
+
+/// 河流下切参数（旧版固定深度 U 形下切，保留给兼容测试；新管线用 [`RiverSimParams`]）。
 #[derive(Clone, Copy, Debug)]
 pub struct RiverCarveParams {
     /// 下切深度 = 河宽 × depth_ratio（夹在 min/max 之间）。
@@ -271,33 +427,86 @@ pub fn extract_river_network(
     water_level: f32,
     params: &HydrologyParams,
 ) -> RiverNetwork {
+    extract_river_network_with_flow(
+        faces,
+        res,
+        radius_m,
+        water_level,
+        params,
+        &RiverFlowParams::default(),
+    )
+}
+
+/// 带流量参数提取河网矢量（不修改高度）。
+pub fn extract_river_network_with_flow(
+    faces: &[Vec<f32>],
+    res: u32,
+    radius_m: f32,
+    water_level: f32,
+    params: &HydrologyParams,
+    flow: &RiverFlowParams,
+) -> RiverNetwork {
     if res < 2 || faces.len() != 6 {
         return RiverNetwork::default();
     }
     let heights = flatten(faces);
     let drainage = compute_drainage(&heights, res, water_level, params);
-    build_river_network(&heights, res, radius_m, water_level, params, &drainage)
+    build_river_network(faces, &heights, res, radius_m, water_level, params, flow, &drainage)
+}
+
+/// 节点的气候降水系数：`use_climate` 时按纬度雨带 + 地形雨影取值，否则为 1。
+fn precip_factor_at(
+    faces: &[Vec<f32>],
+    res: u32,
+    dir: Vec3,
+    water_level: f32,
+    flow: &RiverFlowParams,
+    noise: &Perlin3,
+) -> f32 {
+    if !flow.use_climate {
+        return 1.0;
+    }
+    let h = sample_height(faces, res, dir);
+    let alt = (h - water_level).max(0.0);
+    let p01 = climate::precipitation_at(faces, res, dir, alt, water_level, noise);
+    // 0.25..1.75，平均值约 1：干区变干、湿区变湿，但不至于完全断流。
+    0.25 + 1.5 * p01.clamp(0.0, 1.0)
 }
 
 fn build_river_network(
+    faces: &[Vec<f32>],
     heights: &[f32],
     res: u32,
     radius_m: f32,
     water_level: f32,
     params: &HydrologyParams,
+    flow: &RiverFlowParams,
     drainage: &Drainage,
 ) -> RiverNetwork {
     let r = res as f32;
     let threshold = (r * r * params.river_fraction).max(params.min_cells);
     let cell_m = radius_m.max(1.0) * (std::f32::consts::FRAC_PI_2 / r);
     let cell_area = cell_m * cell_m;
+    let noise = Perlin3::new(flow.climate_seed);
 
     let mut net = RiverNetwork::default();
     let mut node_of: FastMap<u32, u32> = FastMap::default();
 
-    let width_for = |acc_cells: f32| -> f32 {
-        let area_m2 = acc_cells.max(0.0) * cell_area;
-        (params.width_scale_m * area_m2.sqrt()).clamp(params.min_width_m, params.max_width_m)
+    // 按汇水面积、降水与径流换算流量（m³/s）与河宽（米）。
+    let flow_for = |dir: Vec3, acc_cells: f32| -> (f32, f32) {
+        let precip = precip_factor_at(faces, res, dir, water_level, flow, &noise);
+        let acc_eff = acc_cells.max(0.0).powf(flow.discharge_exp.max(0.05));
+        let area_m2 = acc_eff * cell_area;
+        let discharge = area_m2
+            * flow.runoff.max(0.0)
+            * flow.precipitation_scale.max(0.0)
+            * precip
+            * RiverFlowParams::BASE_RAIN_M_PER_YEAR
+            / RiverFlowParams::SECONDS_PER_YEAR;
+        let width = (params.width_scale_m
+            * (area_m2 * flow.runoff.max(0.0) * flow.precipitation_scale.max(0.0) * precip).sqrt())
+        .clamp(params.min_width_m, params.max_width_m);
+        (discharge, width)
     };
 
     let node_id = |cell: u32, net: &mut RiverNetwork, node_of: &mut FastMap<u32, u32>| -> u32 {
@@ -307,9 +516,13 @@ fn build_river_network(
         let id = net.node_dirs.len() as u32;
         let dir = cell_dir(cell as usize, res as u32);
         let acc = drainage.acc[cell as usize];
-            net.node_dirs.push(dir);
-        net.width_m.push(width_for(acc));
+        let (discharge, width) = flow_for(dir, acc);
+        net.node_dirs.push(dir);
+        net.width_m.push(width);
         net.flow_acc.push(acc);
+        net.discharge_m3s.push(discharge);
+        net.incision_m.push(0.0);
+        net.deposition_m.push(0.0);
         node_of.insert(cell, id);
         id
     };
@@ -486,6 +699,325 @@ pub fn rasterize_rivers(
         changed += 1;
     }
     changed
+}
+
+/// 按流量迭代模拟河流下切与淤积（原地修改高度图）。
+///
+/// 与旧 [`rasterize_rivers`] 的区别：
+/// - 下切深度由**流量 + 坡度 + 迭代**决定，而不是固定 `河宽 × 比例`；
+/// - 河床受**局部基准面**约束（默认不低于海平面，也不低于下游河床）；
+/// - 上游侵蚀的泥沙沿程搬运，在平缓处/入海口**淤积**；
+/// - 河谷半径同时受河宽与深度约束，限制最大岸坡，避免两岸成巨型悬崖。
+///
+/// 调用方需自行把 [`RiverSimParams`] 按星球半径缩放（[`RiverSimParams::scaled`]）。
+pub fn simulate_rivers(
+    faces: &mut [Vec<f32>],
+    res: u32,
+    radius_m: f32,
+    water_level: f32,
+    params: &RiverSimParams,
+) -> RiverSimResult {
+    let mut result = RiverSimResult {
+        network: RiverNetwork::default(),
+        changed_texels: 0,
+        eroded_cells_m: 0.0,
+        deposited_cells_m: 0.0,
+    };
+    if res < 2 || faces.len() != 6 {
+        return result;
+    }
+    let radius_m = radius_m.max(1.0);
+    let heights = flatten(faces);
+    let drainage = compute_drainage(&heights, res, water_level, &params.hydrology);
+    let mut net = build_river_network(
+        faces,
+        &heights,
+        res,
+        radius_m,
+        water_level,
+        &params.hydrology,
+        &params.flow,
+        &drainage,
+    );
+    let n = net.node_dirs.len();
+    if n == 0 {
+        result.network = net;
+        return result;
+    }
+
+    let cell_m = radius_m * (std::f32::consts::FRAC_PI_2 / res as f32);
+    let h0: Vec<f32> = net
+        .node_dirs
+        .iter()
+        .map(|&d| sample_height(faces, res, d))
+        .collect();
+    let is_land: Vec<bool> = h0.iter().map(|&h| h >= water_level).collect();
+
+    // 下游关系（每个节点最多一条出边；出口/海洋节点没有下游）。
+    let mut down: Vec<Option<usize>> = vec![None; n];
+    for &[a, b] in &net.edges {
+        if let (Some(slot), true) = (down.get_mut(a as usize), (b as usize) < n) {
+            *slot = Some(b as usize);
+        }
+    }
+    let dist_to = |i: usize, j: usize| -> f32 {
+        let ang = net.node_dirs[i]
+            .dot(net.node_dirs[j])
+            .clamp(-1.0, 1.0)
+            .acos();
+        (ang * radius_m).max(cell_m)
+    };
+
+    // 下游在前（汇流量大）→ 处理基准面约束；逆序（上游在前）→ 传递泥沙。
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        net.flow_acc[b]
+            .partial_cmp(&net.flow_acc[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    let order_up: Vec<usize> = order.iter().rev().copied().collect();
+
+    let iterations = params.iterations.max(1);
+    let q_ref = 2_000.0f32;
+    let min_grad = 2.0e-4f32;
+    let base_floor = if params.respect_base_level {
+        water_level
+    } else {
+        f32::NEG_INFINITY
+    };
+
+    let mut bed = h0.clone();
+    let mut incision = vec![0.0f32; n];
+    let mut deposition = vec![0.0f32; n];
+
+    for _ in 0..iterations {
+        let mut eroded = vec![0.0f32; n];
+
+        // 第一遍（下游 → 上游）：按水流功率下切，受局部基准面与下游河床约束。
+        for &i in &order {
+            if !is_land[i] {
+                continue;
+            }
+            let (floor, slope) = match down[i] {
+                Some(d) => {
+                    let dist = dist_to(i, d);
+                    let f = bed[d].max(base_floor) + min_grad * dist;
+                    let s = ((bed[i] - bed[d]) / dist).max(0.0);
+                    (f, s)
+                }
+                None => (base_floor, 0.0),
+            };
+            if bed[i] < floor {
+                // 河床已低于基准面/下游（填洼虚拟面造成的洼地）：本轮不再下切，
+                // 也不用抬高到 floor（那会在洼地里堆出巨厚沉积）；淤积留给第二遍。
+                continue;
+            }
+            let q_norm = (net.discharge_m3s[i].max(0.0) / q_ref).sqrt().min(8.0);
+            let s_norm = (slope / 0.01).max(0.0).sqrt().min(4.0);
+            let mut incise =
+                (params.incision_rate * q_norm * s_norm).min(1.0) * params.max_incision_m;
+            incise = incise.min(bed[i] - floor).max(0.0);
+            bed[i] -= incise;
+            incision[i] += incise;
+            eroded[i] = incise;
+        }
+
+        // 第二遍（上游 → 下游）：搬运泥沙，坡度平缓处卸下，入海口形成淤积。
+        let mut incoming = vec![0.0f32; n];
+        for &i in &order_up {
+            let mut sediment = incoming[i] + eroded[i];
+            if sediment <= 0.0 {
+                continue;
+            }
+            let slope = match down[i] {
+                Some(d) => ((bed[i] - bed[d]) / dist_to(i, d)).max(0.0),
+                None => 0.0,
+            };
+            let flatness = 1.0 - (slope / 0.01).clamp(0.0, 1.0);
+            let rate = params.deposition_rate.clamp(0.0, 1.0);
+            let mut dep = if down[i].is_none() {
+                // 出口：卸下剩余泥沙（冲积扇/三角洲），其余被带出流域。
+                sediment * rate
+            } else {
+                sediment * rate * flatness
+            };
+            // 淤积不应无限抬高地表：最多比原始地表高半个单步最大下切。
+            let max_bed = h0[i] + params.max_incision_m * 0.5;
+            dep = dep.min((max_bed - bed[i]).max(0.0));
+            bed[i] += dep;
+            deposition[i] += dep;
+            sediment -= dep;
+            if let Some(d) = down[i] {
+                incoming[d] += sediment;
+            }
+        }
+    }
+
+    // --- 光栅化：把每个节点/河段的净变化（淤积 − 下切）刻进高度图 ---
+    let r = res as i32;
+    let r2 = (res as usize) * (res as usize);
+    let cell_angle = std::f32::consts::FRAC_PI_2 / res as f32;
+    let mut cut: DeltaMap = DeltaMap::default();
+    let mut fill: DeltaMap = DeltaMap::default();
+
+    let radius_of = |width: f32, depth: f32| -> f32 {
+        let by_width = width * params.bank_ratio / radius_m;
+        // 剖面最大坡度 ≈ 2.7 × 深度 / 半径；取 4 倍深度作半径把岸坡限制在 ~34° 内。
+        let by_slope = depth * 4.0 / radius_m;
+        by_width
+            .max(by_slope)
+            .max(params.min_cells_radius * cell_angle)
+    };
+
+    let mut stamp = |dir: Vec3, width: f32, delta: f32| {
+        if !(width > 0.0) || delta == 0.0 || !delta.is_finite() || !dir.is_finite() {
+            return;
+        }
+        let depth = delta.abs();
+        let radius_ang = radius_of(width, depth);
+        if radius_ang <= 0.0 || radius_ang > 1.0 {
+            return;
+        }
+        let r_px = radius_ang / cell_angle;
+        for face in faces_touched_by_cap(dir, radius_ang) {
+            let (s, t) = crate::planet::cube::face_st_on(face, dir);
+            let cx = (s * 0.5 + 0.5) * res as f32 - 0.5;
+            let cy = (t * 0.5 + 0.5) * res as f32 - 0.5;
+            let x0 = (cx - r_px - 1.0).floor() as i32;
+            let x1 = (cx + r_px + 1.0).ceil() as i32;
+            let y0 = (cy - r_px - 1.0).floor() as i32;
+            let y1 = (cy + r_px + 1.0).ceil() as i32;
+            let x_lo = x0.max(0);
+            let y_lo = y0.max(0);
+            let x_hi = x1.min(r - 1);
+            let y_hi = y1.min(r - 1);
+            if x_lo > x_hi || y_lo > y_hi {
+                continue;
+            }
+            let face_idx = face as usize;
+            for y in y_lo..=y_hi {
+                for x in x_lo..=x_hi {
+                    let d = dir_from_texel(face, x, y, res);
+                    let ang = d.dot(dir).clamp(-1.0, 1.0).acos();
+                    if ang >= radius_ang {
+                        continue;
+                    }
+                    let idx = y as usize * res as usize + x as usize;
+                    let flat = face_idx * r2 + idx;
+                    let h = faces[face_idx][idx];
+                    if h < water_level - params.ocean_skip_below_m {
+                        continue;
+                    }
+                    let q = ang / radius_ang;
+                    if delta < 0.0 {
+                        // U 形河谷：中心 45% 半宽为平底，外侧平滑升到 0。
+                        const FLAT: f32 = 0.45;
+                        let profile = if q <= FLAT {
+                            1.0
+                        } else {
+                            let u = (1.0 - q) / (1.0 - FLAT);
+                            u * u * (3.0 - 2.0 * u)
+                        };
+                        let mut dv = depth * profile;
+                        if params.respect_base_level {
+                            // 任何 texel 都不被切到海平面以下。
+                            dv = dv.min((h - water_level).max(0.0));
+                        }
+                        if dv <= 0.0 {
+                            continue;
+                        }
+                        let e = cut.entry(flat).or_insert(0.0);
+                        if dv > *e {
+                            *e = dv;
+                        }
+                    } else {
+                        // 淤积：中心最厚、边缘平滑衰减的圆丘。
+                        let u = 1.0 - q;
+                        let profile = u * u * (3.0 - 2.0 * u);
+                        let dv = (depth * profile).min(params.max_incision_m);
+                        if dv <= 0.0 {
+                            continue;
+                        }
+                        let e = fill.entry(flat).or_insert(0.0);
+                        if dv > *e {
+                            *e = dv;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let delta_at = |i: usize| deposition[i] - incision[i];
+    for i in 0..n {
+        stamp(net.node_dirs[i], net.width_m[i], delta_at(i));
+    }
+    for &[ia, ib] in &net.edges {
+        let (ia, ib) = (ia as usize, ib as usize);
+        let (Some(&da), Some(&db)) = (net.node_dirs.get(ia), net.node_dirs.get(ib)) else {
+            continue;
+        };
+        let (wa, wb) = (net.width_m[ia], net.width_m[ib]);
+        let (dda, ddb) = (delta_at(ia), delta_at(ib));
+        if !(wa > 0.0) || !(wb > 0.0) || !da.is_finite() || !db.is_finite() {
+            continue;
+        }
+        let dot = da.dot(db).clamp(-1.0, 1.0);
+        let angle = dot.acos();
+        if angle < 1e-6 {
+            continue;
+        }
+        let min_depth = dda.abs().min(ddb.abs()).max(1.0);
+        let r_min = radius_of(wa.min(wb), min_depth).max(1e-6);
+        let steps = ((angle / (r_min * 0.35)).ceil() as usize).clamp(1, 4096);
+        if steps <= 1 {
+            continue;
+        }
+        let sin_angle = angle.sin().max(1e-6);
+        for k in 1..steps {
+            let t = k as f32 / steps as f32;
+            let dir = if angle < 1e-3 {
+                (da.lerp(db, t)).normalize_or_zero()
+            } else {
+                ((da * ((1.0 - t) * angle).sin() + db * (t * angle).sin()) / sin_angle)
+                    .normalize_or_zero()
+            };
+            stamp(
+                dir,
+                wa + (wb - wa) * t,
+                dda + (ddb - dda) * t,
+            );
+        }
+    }
+
+    let mut changed = 0usize;
+    for (flat, dv) in cut {
+        if dv <= 0.0 {
+            continue;
+        }
+        let (face, x, y) = cell_parts(flat, res);
+        let idx = y as usize * res as usize + x as usize;
+        faces[face as usize][idx] -= dv;
+        changed += 1;
+    }
+    for (flat, dv) in fill {
+        if dv <= 0.0 {
+            continue;
+        }
+        let (face, x, y) = cell_parts(flat, res);
+        let idx = y as usize * res as usize + x as usize;
+        faces[face as usize][idx] += dv;
+        changed += 1;
+    }
+
+    net.incision_m = incision;
+    net.deposition_m = deposition;
+    result.network = net;
+    result.changed_texels = changed;
+    result.eroded_cells_m = result.network.incision_m.iter().map(|&v| v as f64).sum();
+    result.deposited_cells_m = result.network.deposition_m.iter().map(|&v| v as f64).sum();
+    result
 }
 
 #[cfg(test)]
@@ -699,6 +1231,9 @@ mod tests {
             edges: vec![[0, 1]],
             width_m: vec![width, width],
             flow_acc: vec![1000.0, 2000.0],
+            discharge_m3s: vec![500.0, 900.0],
+            incision_m: vec![0.0, 0.0],
+            deposition_m: vec![0.0, 0.0],
         };
         let cp = RiverCarveParams::default();
         let changed = rasterize_rivers(&mut faces, res, radius, 0.0, &net, &cp);
@@ -725,6 +1260,9 @@ mod tests {
             edges: vec![],
             width_m: vec![width],
             flow_acc: vec![1000.0],
+            discharge_m3s: vec![500.0],
+            incision_m: vec![0.0],
+            deposition_m: vec![0.0],
         };
         rasterize_rivers(&mut faces_once, res, radius, 0.0, &net_once, &cp);
         let center_once = faces_once[Face::Pz as usize][32 * res as usize + 31];
@@ -768,6 +1306,9 @@ mod tests {
             edges: vec![[0, 1]],
             width_m: vec![width, width],
             flow_acc: vec![1000.0, 2000.0],
+            discharge_m3s: vec![500.0, 900.0],
+            incision_m: vec![0.0, 0.0],
+            deposition_m: vec![0.0, 0.0],
         };
         let cp = RiverCarveParams::default();
         rasterize_rivers(&mut faces, res, radius, 0.0, &net, &cp);
