@@ -50,6 +50,117 @@ fn nearest_palette_stop(stops: &[ColorStop], rect: egui::Rect, px: f32) -> Optio
     best.map(|(i, _)| i)
 }
 
+/// 简单的非零随机种子（时间纳秒做整数哈希，不引入额外依赖）。
+fn random_seed() -> u32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678_9ABC_DEF0);
+    let mut x = (nanos as u32) ^ ((nanos >> 32) as u32).wrapping_mul(0x9E37_79B9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    if x == 0 {
+        1
+    } else {
+        x
+    }
+}
+
+/// 右侧面板的「区域生成」区（仅在选中区域工具时显示）。
+fn draw_region_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor, export_busy: bool) {
+    use crate::gen::region::RegionPreset;
+
+    ui.heading(lang.t("region.title"));
+    ui.label(lang.t("region.hint"));
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label(lang.t("region.seed"));
+        ui.add(egui::DragValue::new(&mut editor.region_params.seed).speed(1.0));
+        if ui.button(lang.t("region.random")).clicked() {
+            editor.region_params.seed = random_seed();
+        }
+    });
+
+    ui.label(lang.t("region.preset"));
+    let current = editor.region_params.preset;
+    egui::ComboBox::from_id_salt("region_preset")
+        .selected_text(lang.t(current.label_key()))
+        .show_ui(ui, |ui| {
+            for preset in RegionPreset::ALL {
+                let selected = editor.region_params.preset == preset;
+                if ui.selectable_label(selected, lang.t(preset.label_key())).clicked()
+                    && !selected
+                {
+                    preset.apply_to(&mut editor.region_params);
+                }
+            }
+        });
+
+    ui.label(lang.t("region.relief"));
+    ui.add(
+        egui::Slider::new(&mut editor.region_params.relief_m, 100.0..=8_000.0).suffix(" m"),
+    );
+    ui.label(lang.t("region.ridge"));
+    ui.add(egui::Slider::new(&mut editor.region_params.ridge, 0.0..=1.0));
+    ui.label(lang.t("region.offset"));
+    ui.add(
+        egui::Slider::new(&mut editor.region_params.offset_m, -4_000.0..=4_000.0).suffix(" m"),
+    );
+    ui.label(lang.t("region.blend"));
+    ui.add(
+        egui::Slider::new(&mut editor.region_params.blend_frac, 0.05..=0.45)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+    );
+
+    ui.separator();
+    match &editor.region_mask {
+        Some(mask) => {
+            let (w, h) = mask.size_deg();
+            ui.label(format!(
+                "{}: {:.1}° × {:.1}°",
+                lang.t("region.selected"),
+                w,
+                h
+            ));
+        }
+        None => {
+            ui.label(lang.t("region.none"));
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                editor.region_mask.is_some(),
+                egui::Button::new(lang.t("region.clear")),
+            )
+            .clicked()
+        {
+            editor.region_mask = None;
+            editor.region_notice = None;
+        }
+        let can_generate =
+            editor.region_mask.is_some() && !export_busy && !editor.region_requested;
+        let resp = ui
+            .add_enabled(can_generate, egui::Button::new(lang.t("region.generate")))
+            .on_disabled_hover_text(lang.t("region.busy"));
+        if resp.clicked() {
+            editor.region_requested = true;
+        }
+    });
+    if let Some((ok, msg)) = &editor.region_notice {
+        let color = if *ok {
+            egui::Color32::from_rgb(120, 200, 140)
+        } else {
+            egui::Color32::from_rgb(230, 120, 110)
+        };
+        ui.colored_label(color, msg);
+    }
+}
+
 /// 绘制整个界面（顶栏 / 左侧工具栏 / 右侧视角与导出 / 底部状态栏 / 小地图）。
 pub fn draw_ui(
     root: &mut egui::Ui,
@@ -249,7 +360,14 @@ pub fn draw_ui(
     });
 
     egui::Panel::right("planet").show(root, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.add_space(4.0);
+        if editor.tool.is_region() {
+            draw_region_panel(ui, lang, editor, export_busy);
+            ui.separator();
+        }
         ui.heading(lang.t("view.title"));
         ui.add_space(4.0);
 
@@ -389,6 +507,7 @@ pub fn draw_ui(
         if ui.button(lang.t("palette.edit")).clicked() {
             editor.show_palette_editor = true;
         }
+            });
     });
 
     // 生成选项窗口：调整参数不触发任何重新生成，只有「确认生成」才置位。

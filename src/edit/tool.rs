@@ -28,10 +28,12 @@ pub enum Tool {
     Terrace,
     /// 河流（矢量折线，尚未改高度场）
     River,
+    /// 区域生成：框选一块球面区域，随机生成地形并与周边平滑融合
+    Region,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Raise,
         Tool::Lower,
         Tool::Smooth,
@@ -43,6 +45,7 @@ impl Tool {
         Tool::Crater,
         Tool::Terrace,
         Tool::River,
+        Tool::Region,
     ];
 
     /// 语言包键。
@@ -59,14 +62,20 @@ impl Tool {
             Tool::Crater => "tool.crater",
             Tool::Terrace => "tool.terrace",
             Tool::River => "tool.river",
+            Tool::Region => "tool.region",
         }
     }
 
     /// 该工具是否已经在 `apply_dab` 里实现。
     ///
-    /// `River` 走矢量折线，不直接改高度场。
+    /// `River` 走矢量折线、`Region` 走框选整块生成，都不走逐笔 `apply_dab`。
     pub fn sculpts_height(self) -> bool {
-        !matches!(self, Tool::River)
+        !matches!(self, Tool::River | Tool::Region)
+    }
+
+    /// 是否是区域生成工具（左键拖出矩形选区，而不是刷地形）。
+    pub fn is_region(self) -> bool {
+        matches!(self, Tool::Region)
     }
 
     /// 稳定的英文短名（小写），给自动化开关 `FPE_TOOL` 用。
@@ -85,6 +94,7 @@ impl Tool {
             Tool::Crater => "crater",
             Tool::Terrace => "terrace",
             Tool::River => "river",
+            Tool::Region => "region",
         }
     }
 
@@ -98,6 +108,7 @@ impl Tool {
                 ToolGroup::Detail
             }
             Tool::River => ToolGroup::Vector,
+            Tool::Region => ToolGroup::Region,
         }
     }
 }
@@ -111,6 +122,8 @@ pub enum ToolGroup {
     Detail,
     /// 矢量要素：河流
     Vector,
+    /// 区域生成：框选后随机生成并融合
+    Region,
 }
 
 #[cfg(test)]
@@ -125,10 +138,15 @@ mod tests {
     }
 
     #[test]
-    fn only_river_skips_height_sculpting() {
+    fn only_non_sculpting_tools_skip_height_sculpting() {
         for tool in Tool::ALL {
-            assert_eq!(tool.sculpts_height(), tool != Tool::River);
+            assert_eq!(
+                tool.sculpts_height(),
+                !matches!(tool, Tool::River | Tool::Region)
+            );
         }
+        assert!(Tool::Region.is_region());
+        assert!(!Tool::River.is_region() && !Tool::Raise.is_region());
     }
 
     #[test]
@@ -146,7 +164,7 @@ mod tests {
 
     #[test]
     fn tool_count_is_stable() {
-        assert_eq!(Tool::ALL.len(), 11);
+        assert_eq!(Tool::ALL.len(), 12);
         assert_eq!(Tool::ALL.iter().filter(|t| t.sculpts_height()).count(), 10);
     }
 

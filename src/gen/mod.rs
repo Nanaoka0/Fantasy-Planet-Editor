@@ -4,5 +4,6 @@ pub mod erosion;
 pub mod field;
 pub mod hydrology;
 pub mod pipeline;
+pub mod region;
 pub mod tectonics;
 pub mod terrain;

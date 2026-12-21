@@ -6,12 +6,14 @@
 use crate::edit::brush::Brush;
 use crate::edit::undo::UndoStack;
 pub use crate::edit::Tool;
+use crate::gen::region::RegionParams;
 use crate::gen::terrain::{
     PlanetKind, TerrainParams, DEFAULT_CONTINENT_COUNT, DEFAULT_LAND_FRACTION,
     DEFAULT_MOUNTAIN_AMOUNT,
 };
 use crate::planet::bake::ExportPreset;
 use crate::planet::palette::HypsometricScheme;
+use crate::planet::region::RegionMask;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
 
 /// 一次导出的结果摘要，供状态栏显示。纯数据，与 `export` 适配层解耦。
@@ -95,6 +97,15 @@ pub struct Editor {
     pub palette_io_path: String,
     /// 最近一次方案导入 / 导出的提示：`Some((成功, 文案))`。
     pub palette_notice: Option<(bool, String)>,
+    // --- 区域生成（框选球面上一块区域 → 随机生成并平滑融合进周边地形）---
+    /// 当前框选的球面选区（锚定在球面方向与相机快照上，与屏幕像素无关）。
+    pub region_mask: Option<RegionMask>,
+    /// 区域生成参数（种子 / 风格 / 起伏 / 融合带宽度）。
+    pub region_params: RegionParams,
+    /// 请求执行一次区域生成（每帧开头消费）。
+    pub region_requested: bool,
+    /// 最近一次区域操作的提示：`Some((成功, 文案))`。
+    pub region_notice: Option<(bool, String)>,
     /// 请求重置视角。
     pub reset_view: bool,
     /// 请求回正：俯仰归零、正北朝上（位置不变）。
@@ -155,6 +166,10 @@ impl Default for Editor {
             selected_palette_stop: 0,
             palette_io_path: "exports/palette.json".to_string(),
             palette_notice: None,
+            region_mask: None,
+            region_params: RegionParams::default(),
+            region_requested: false,
+            region_notice: None,
             reset_view: false,
             reset_north: false,
             undo_requested: false,

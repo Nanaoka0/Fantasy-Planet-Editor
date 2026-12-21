@@ -114,6 +114,7 @@ impl ApplicationHandler for App {
                     session.clear_cursor();
                 } else {
                     session.set_cursor(position.x as f32, position.y as f32);
+                    session.update_region_drag(position.x as f32, position.y as f32);
                 }
                 // 中键永远不会被界面用到（egui 里没有中键拖动的手势），所以
                 // 中键拖动**不看** `consumed`：即使 egui 把事件算作「已消费」，
@@ -156,12 +157,19 @@ impl ApplicationHandler for App {
                     println!("[input] {button:?} pressed={pressed} consumed={consumed}");
                 }
                 if button == MouseButton::Right {
-                    // 在面板上按右键（拖滑块、开菜单）不是转视角：
-                    // 否则「在界面上按下、移进视口」会直接开始旋转。
-                    self.right_down = pressed && !consumed;
-                    // 重新按下时清掉"上一位置"，避免第一帧跳一大段
-                    if self.right_down {
+                    // 框选拖拽期间按右键 = 取消这次框选，不转视角。
+                    if pressed && session.is_region_dragging() {
+                        session.cancel_region_drag();
+                        self.right_down = false;
                         self.last_mouse = None;
+                    } else {
+                        // 在面板上按右键（拖滑块、开菜单）不是转视角：
+                        // 否则「在界面上按下、移进视口」会直接开始旋转。
+                        self.right_down = pressed && !consumed;
+                        // 重新按下时清掉"上一位置"，避免第一帧跳一大段
+                        if self.right_down {
+                            self.last_mouse = None;
+                        }
                     }
                 } else if button == MouseButton::Middle {
                     // 中键 = 旋转相机。界面上没有中键手势，所以不理会 `consumed`，
@@ -171,11 +179,18 @@ impl ApplicationHandler for App {
                         self.last_mouse = None;
                     }
                 } else if button == MouseButton::Left {
-                    // 左键刷地形；点在界面上时交给 egui，不动地形。
+                    // 左键：区域工具下框选球面区域；其它工具刷地形。
+                    // 点在界面上时交给 egui，不动地形。
                     if pressed {
                         if !consumed {
-                            session.begin_stroke();
+                            if self.editor.tool.is_region() {
+                                session.begin_region_drag();
+                            } else {
+                                session.begin_stroke();
+                            }
                         }
+                    } else if session.is_region_dragging() {
+                        session.end_region_drag(&mut self.editor, &self.lang);
                     } else {
                         session.end_stroke();
                     }
@@ -186,13 +201,26 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 use winit::keyboard::{KeyCode, PhysicalKey};
-                if !consumed
-                    && event.state == ElementState::Pressed
-                    && self.modifiers.contains(winit::keyboard::ModifiersState::CONTROL)
-                {
+                if !consumed && event.state == ElementState::Pressed {
                     match event.physical_key {
-                        PhysicalKey::Code(KeyCode::KeyZ) => self.editor.undo_requested = true,
-                        PhysicalKey::Code(KeyCode::KeyY) => self.editor.redo_requested = true,
+                        PhysicalKey::Code(KeyCode::Escape) => {
+                            // Esc：先取消正在进行的框选，否则清除已定选区。
+                            if session.is_region_dragging() {
+                                session.cancel_region_drag();
+                            } else if self.editor.region_mask.is_some() {
+                                self.editor.region_mask = None;
+                                self.editor.region_notice = None;
+                            }
+                        }
+                        PhysicalKey::Code(key)
+                            if self.modifiers.contains(winit::keyboard::ModifiersState::CONTROL) =>
+                        {
+                            match key {
+                                KeyCode::KeyZ => self.editor.undo_requested = true,
+                                KeyCode::KeyY => self.editor.redo_requested = true,
+                                _ => {}
+                            }
+                        }
                         _ => {}
                     }
                 }

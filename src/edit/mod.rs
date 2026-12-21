@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod brush;
+pub mod region;
 pub mod tool;
 pub mod undo;
 

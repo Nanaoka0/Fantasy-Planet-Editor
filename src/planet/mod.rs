@@ -9,3 +9,4 @@ pub mod mesh;
 pub mod noise;
 pub mod palette;
 pub mod pick;
+pub mod region;

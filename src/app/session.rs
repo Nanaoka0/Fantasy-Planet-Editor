@@ -9,14 +9,17 @@ use std::time::Instant;
 use crate::app::editor::{Editor, ExportSummary};
 use crate::edit::apply::{apply_dab_recorded, DabStrength, StrokeCtx, NO_DIRTY};
 use crate::edit::brush::stroke_dabs;
+use crate::edit::region::apply_region;
 use crate::edit::undo::StrokeRecorder;
 use crate::export::{self, ExportOptions, ExportReport};
 use crate::gen::hydrology::RiverNetwork;
 use crate::gen::pipeline;
+use crate::gen::region::filter_rivers_outside;
 use crate::i18n::Lang;
 use crate::planet::cube::Face;
 use crate::planet::height::{DirtyRect, HeightField, HeightRange};
 use crate::planet::pick::{self, Ray, Relief, SurfaceHit};
+use crate::planet::region::{CameraView, RegionMask};
 use crate::render::camera::OrbitCamera;
 use crate::render::cursor::CursorRenderer;
 use crate::render::planet_renderer::PlanetRenderer;
@@ -34,6 +37,13 @@ struct ActiveStroke {
     recorder: StrokeRecorder,
     /// 上一个 dab 的方向：下一帧从这里沿大圆补间到新位置。
     last_dir: Vec3,
+}
+
+/// 一次区域框选拖拽（物理像素坐标：x 向右、y 向下）。
+#[derive(Clone, Copy, Debug)]
+struct RegionDrag {
+    start_px: (f32, f32),
+    current_px: (f32, f32),
 }
 
 /// 平滑/压平/坡度每秒的插值速率（与帧率无关）。
@@ -98,6 +108,8 @@ pub struct Session {
     painting: bool,
     /// 当前笔画；`None` 表示没有进行中的拖动。
     stroke: Option<ActiveStroke>,
+    /// 正在进行中的区域框选拖拽；`None` 表示没有在框选。
+    region_drag: Option<RegionDrag>,
     /// 自动化截图用的「自动按住左键」截止时刻（仅 debug 构建）。
     #[cfg(debug_assertions)]
     demo_paint_until: Option<Instant>,
@@ -199,6 +211,7 @@ impl Session {
             export_rx: None,
             painting: false,
             stroke: None,
+            region_drag: None,
             #[cfg(debug_assertions)]
             demo_paint_until: demo_paint_deadlines().0,
             #[cfg(debug_assertions)]
@@ -451,6 +464,168 @@ impl Session {
         self.painting = false;
     }
 
+    /// 是否正在用左键拖拽框选区域。
+    pub fn is_region_dragging(&self) -> bool {
+        self.region_drag.is_some()
+    }
+
+    /// 当前相机参数快照（贴到球面选区上，之后转动相机也不会改变已定选区）。
+    fn region_camera_view(&self) -> CameraView {
+        let w = self.config.width.max(1) as f32;
+        let h = self.config.height.max(1) as f32;
+        let aspect = w / h;
+        let forward = self.camera.forward();
+        let up = self.camera.up();
+        let right = forward.cross(up).normalize_or_zero();
+        let tan_y = (self.camera.fov_y() * 0.5).tan();
+        CameraView {
+            eye: self.camera.eye(),
+            right,
+            up,
+            forward,
+            tan_x: tan_y * aspect,
+            tan_y,
+            radius_m: self.camera.planet_radius.max(1e-3),
+        }
+    }
+
+    /// 左键按下：开始框选区域。以当前光标位置为起点。
+    pub fn begin_region_drag(&mut self) {
+        if self.export_rx.is_some() {
+            return;
+        }
+        let Some((x, y)) = self.cursor_px else {
+            return;
+        };
+        self.region_drag = Some(RegionDrag {
+            start_px: (x, y),
+            current_px: (x, y),
+        });
+    }
+
+    /// 拖拽中：更新矩形终点。
+    pub fn update_region_drag(&mut self, x: f32, y: f32) {
+        if let Some(drag) = &mut self.region_drag {
+            drag.current_px = (x, y);
+        }
+    }
+
+    /// 右键 / Esc：取消正在进行的框选拖拽（已确定并保留的选区不受影响）。
+    pub fn cancel_region_drag(&mut self) {
+        self.region_drag = None;
+    }
+
+    /// 左键抬起：结束框选，把屏幕矩形构造成锚定球面的 `RegionMask`。
+    pub fn end_region_drag(&mut self, editor: &mut Editor, lang: &Lang) {
+        let Some(drag) = self.region_drag.take() else {
+            return;
+        };
+        let (sx, sy) = drag.start_px;
+        let (cx, cy) = drag.current_px;
+        let min_x = sx.min(cx);
+        let max_x = sx.max(cx);
+        let min_y = sy.min(cy);
+        let max_y = sy.max(cy);
+        if (max_x - min_x) < crate::planet::region::MIN_PIXELS
+            || (max_y - min_y) < crate::planet::region::MIN_PIXELS
+        {
+            editor.region_notice = Some((false, lang.t("region.too_small").to_string()));
+            return;
+        }
+        let w = self.config.width.max(1) as f32;
+        let h = self.config.height.max(1) as f32;
+        let x0 = 2.0 * min_x / w - 1.0;
+        let x1 = 2.0 * max_x / w - 1.0;
+        // NDC 的 y 向上：屏幕上方对应 y1，下方对应 y0。
+        let y0 = 1.0 - 2.0 * max_y / h;
+        let y1 = 1.0 - 2.0 * min_y / h;
+        match RegionMask::from_screen_rect(self.region_camera_view(), [x0, y0, x1, y1]) {
+            Some(mask) => {
+                editor.region_mask = Some(mask);
+                editor.region_notice = None;
+            }
+            None => {
+                editor.region_notice = Some((false, lang.t("region.no_surface").to_string()));
+            }
+        }
+        self.egui_ctx.request_repaint();
+    }
+
+    /// 执行一次区域生成：只改选区内高度场、平滑融合边界，并作为一步撤销记录。
+    fn run_region(&mut self, editor: &mut Editor, lang: &Lang) {
+        editor.region_requested = false;
+        let Some(mask) = editor.region_mask.clone() else {
+            editor.region_notice = Some((false, lang.t("region.no_selection").to_string()));
+            return;
+        };
+        if self.export_rx.is_some() || editor.export_running {
+            editor.region_notice = Some((false, lang.t("region.busy").to_string()));
+            return;
+        }
+        let params = editor.region_params;
+        let radius_m = editor.planet_radius_m;
+        let started = Instant::now();
+        let Some(field) = Arc::get_mut(&mut self.heights) else {
+            editor.region_notice = Some((false, lang.t("region.busy").to_string()));
+            return;
+        };
+        let mut recorder = StrokeRecorder::new();
+        let applied = apply_region(field, &mask, &params, radius_m, &mut recorder);
+        if applied.is_empty() {
+            editor.region_notice = Some((false, lang.t("region.no_change").to_string()));
+            return;
+        }
+        let stroke = recorder.finish();
+        editor.undo.record(stroke);
+
+        // 选区内的旧河网与新地形不再对应：删除选区内节点及相连河段。
+        let removed_edges = filter_rivers_outside(
+            &mut self.rivers.node_dirs,
+            &mut self.rivers.edges,
+            &mut self.rivers.width_m,
+            &mut self.rivers.flow_acc,
+            &mask,
+        );
+        editor.river_edges = self.rivers.edges.len();
+
+        let rects = applied.rects;
+        let touched_faces = rects.iter().filter(|r| !r.is_empty()).count();
+        self.upload_rects(
+            rects
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (!r.is_empty()).then_some((Face::ALL[i], *r))),
+        );
+        self.update_minimap(editor);
+        self.verify_height_upload();
+
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        let (w_deg, h_deg) = mask.size_deg();
+        println!(
+            "[region] 选区 {:.1}°×{:.1}° 改动 {} texel / {} 个面 / 过滤河段 {}（剩余 {} 边）/ 风格 {:?} 种子 {} / 用时 {:.1} ms，撤销栈 {} 步",
+            w_deg,
+            h_deg,
+            applied.changed_texels,
+            touched_faces,
+            removed_edges,
+            self.rivers.edges.len(),
+            params.preset,
+            params.seed,
+            ms,
+            editor.undo.len(),
+        );
+        editor.region_notice = Some((
+            true,
+            format!(
+                "{} · {} texel · {:.0} ms",
+                lang.t("region.ok"),
+                applied.changed_texels,
+                ms
+            ),
+        ));
+        self.egui_ctx.request_repaint();
+    }
+
     /// 每帧把「按住左键 + 当前命中点」翻译成一次或多次 dab。
     ///
     /// - 起步时以命中点为笔刷中心立刻来一下，不用等鼠标移动；
@@ -593,6 +768,10 @@ impl Session {
         }
         println!("[verify] 高度纹理 vs CPU 最大偏差 {max_diff:.4} m");
     }
+
+    /// release 构建没有回读自检，保留空实现让调用点无需条件编译。
+    #[cfg(not(debug_assertions))]
+    fn verify_height_upload(&self) {}
 
     /// 屏幕像素 -> 世界射线 -> 位移表面求交。
     fn pick_at(&self, editor: &Editor) -> Option<SurfaceHit> {
@@ -819,6 +998,11 @@ impl Session {
             self.egui_ctx.request_repaint();
         }
 
+        // 区域生成：只改选区内的 CPU 高度场并增量上传，绝不触发全星球重新生成。
+        if std::mem::take(&mut editor.region_requested) {
+            self.run_region(editor, lang);
+        }
+
         if std::mem::take(&mut editor.reset_view) {
             self.reset_camera(editor);
         }
@@ -913,6 +1097,40 @@ impl Session {
             }
         }
 
+        // 自动化验证：`FPE_REGION="x0,y0,x1,y1"`（客户区像素）套用一次框选并生成；
+        // 可选 `FPE_REGION_PRESET` / `FPE_REGION_SEED` / `FPE_REGION_UNDO=1`。
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static APPLIED: AtomicBool = AtomicBool::new(false);
+            if !APPLIED.swap(true, Ordering::Relaxed) {
+                if let Some((x0, y0, x1, y1)) = demo_region_rect() {
+                    editor.tool = crate::edit::Tool::Region;
+                    if let Some(preset) = demo_region_preset() {
+                        preset.apply_to(&mut editor.region_params);
+                    }
+                    if let Some(seed) = demo_region_seed() {
+                        editor.region_params.seed = seed;
+                    }
+                    self.region_drag = Some(RegionDrag {
+                        start_px: (x0, y0),
+                        current_px: (x1, y1),
+                    });
+                    self.end_region_drag(editor, lang);
+                    editor.region_requested = true;
+                }
+            }
+            static UNDO_DONE: AtomicBool = AtomicBool::new(false);
+            if !UNDO_DONE.load(Ordering::Relaxed) {
+                if let Some(at) = demo_region_undo_at() {
+                    if now >= at && editor.undo.can_undo() {
+                        UNDO_DONE.store(true, Ordering::Relaxed);
+                        editor.undo_requested = true;
+                    }
+                }
+            }
+        }
+
         // 撤销/重做：领域层换好 CPU 数据，这里只负责把脏矩形重新传上 GPU。
         if std::mem::take(&mut editor.undo_requested) {
             if let Some(field) = Arc::get_mut(&mut self.heights) {
@@ -1002,6 +1220,60 @@ impl Session {
 
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
+
+        // 区域选区叠加层：拖拽中的屏幕矩形 + 已定选区在球面上的投影轮廓。
+        if self.region_drag.is_some() || editor.region_mask.is_some() {
+            let ppp = full_output.pixels_per_point.max(0.01);
+            let screen_w = self.config.width.max(1) as f32;
+            let screen_h = self.config.height.max(1) as f32;
+            let accent = egui::Color32::from_rgb(255, 196, 64);
+            let painter = self.egui_ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("region_overlay"),
+            ));
+            if let Some(drag) = &self.region_drag {
+                let x0 = drag.start_px.0.min(drag.current_px.0) / ppp;
+                let x1 = drag.start_px.0.max(drag.current_px.0) / ppp;
+                let y0 = drag.start_px.1.min(drag.current_px.1) / ppp;
+                let y1 = drag.start_px.1.max(drag.current_px.1) / ppp;
+                let rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                painter.rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 196, 64, 26),
+                );
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    egui::Stroke::new(1.5, accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if let Some(mask) = &editor.region_mask {
+                let aspect = screen_w / screen_h;
+                let vp = self.camera.view_proj(aspect);
+                let r = self.camera.planet_radius.max(1e-3);
+                let stroke = egui::Stroke::new(1.6, accent);
+                for arc in mask.outline(28) {
+                    let mut prev: Option<egui::Pos2> = None;
+                    for d in arc {
+                        let clip = vp * glam::Vec4::new(d.x * r, d.y * r, d.z * r, 1.0);
+                        if clip.w <= 1e-6 {
+                            prev = None;
+                            continue;
+                        }
+                        let ndc = clip.truncate() / clip.w;
+                        let px = (ndc.x * 0.5 + 0.5) * screen_w;
+                        let py = (1.0 - (ndc.y * 0.5 + 0.5)) * screen_h;
+                        let p = egui::pos2(px / ppp, py / ppp);
+                        if let Some(q) = prev {
+                            painter.line_segment([q, p], stroke);
+                        }
+                        prev = Some(p);
+                    }
+                }
+            }
+        }
 
         // 界面里的视角滑块在本帧生效，再把相机状态回写给状态栏/滑块显示。
         self.sync_view(editor);
@@ -1240,6 +1512,62 @@ fn demo_middle() -> Option<(f32, f32)> {
         let raw = std::env::var("FPE_MIDDLE").ok()?;
         let (x, y) = raw.split_once(',')?;
         Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    })
+}
+
+/// `FPE_REGION="x0,y0,x1,y1"`：启动后模拟一次框选区域并生成（仅 debug 构建）。
+#[cfg(debug_assertions)]
+fn demo_region_rect() -> Option<(f32, f32, f32, f32)> {
+    use std::sync::OnceLock;
+    static RECT: OnceLock<Option<(f32, f32, f32, f32)>> = OnceLock::new();
+    *RECT.get_or_init(|| {
+        let raw = std::env::var("FPE_REGION").ok()?;
+        let mut it = raw.split(',');
+        let mut next = || it.next()?.trim().parse::<f32>().ok();
+        Some((next()?, next()?, next()?, next()?))
+    })
+}
+
+/// `FPE_REGION_PRESET=hills|mountains|archipelago|plateau|basin`。
+#[cfg(debug_assertions)]
+fn demo_region_preset() -> Option<crate::gen::region::RegionPreset> {
+    use crate::gen::region::RegionPreset;
+    use std::sync::OnceLock;
+    static PRESET: OnceLock<Option<RegionPreset>> = OnceLock::new();
+    *PRESET.get_or_init(|| {
+        let name = std::env::var("FPE_REGION_PRESET").ok()?;
+        match name.trim().to_ascii_lowercase().as_str() {
+            "hills" => Some(RegionPreset::Hills),
+            "mountains" => Some(RegionPreset::Mountains),
+            "archipelago" => Some(RegionPreset::Archipelago),
+            "plateau" => Some(RegionPreset::Plateau),
+            "basin" => Some(RegionPreset::Basin),
+            _ => None,
+        }
+    })
+}
+
+/// `FPE_REGION_SEED=<u32>`。
+#[cfg(debug_assertions)]
+fn demo_region_seed() -> Option<u32> {
+    use std::sync::OnceLock;
+    static SEED: OnceLock<Option<u32>> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        std::env::var("FPE_REGION_SEED")
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+}
+
+/// `FPE_REGION_UNDO=1`：区域生成后约 0.9 秒自动撤销一次。
+#[cfg(debug_assertions)]
+fn demo_region_undo_at() -> Option<Instant> {
+    use std::sync::OnceLock;
+    static AT: OnceLock<Option<Instant>> = OnceLock::new();
+    *AT.get_or_init(|| {
+        std::env::var_os("FPE_REGION_UNDO").map(|_| Instant::now() + std::time::Duration::from_millis(900))
     })
 }
 
