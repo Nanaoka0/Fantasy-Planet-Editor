@@ -28,8 +28,8 @@ pub enum Tool {
     Terrace,
     /// 河流（矢量折线，尚未改高度场）
     River,
-    /// 区域生成：框选一块球面区域，随机生成地形并与周边平滑融合
-    Region,
+    /// 通用选区：框选一块球面区域（供区域生成、图层蒙版、模拟范围复用）
+    Select,
 }
 
 impl Tool {
@@ -45,7 +45,7 @@ impl Tool {
         Tool::Crater,
         Tool::Terrace,
         Tool::River,
-        Tool::Region,
+        Tool::Select,
     ];
 
     /// 语言包键。
@@ -62,20 +62,20 @@ impl Tool {
             Tool::Crater => "tool.crater",
             Tool::Terrace => "tool.terrace",
             Tool::River => "tool.river",
-            Tool::Region => "tool.region",
+            Tool::Select => "tool.select",
         }
     }
 
     /// 该工具是否已经在 `apply_dab` 里实现。
     ///
-    /// `River` 走矢量折线、`Region` 走框选整块生成，都不走逐笔 `apply_dab`。
+    /// `River` 走矢量折线、`Select` 走框选选区，都不走逐笔 `apply_dab`。
     pub fn sculpts_height(self) -> bool {
-        !matches!(self, Tool::River | Tool::Region)
+        !matches!(self, Tool::River | Tool::Select)
     }
 
-    /// 是否是区域生成工具（左键拖出矩形选区，而不是刷地形）。
-    pub fn is_region(self) -> bool {
-        matches!(self, Tool::Region)
+    /// 是否是通用选区工具（左键拖出矩形选区，而不是刷地形）。
+    pub fn is_select(self) -> bool {
+        matches!(self, Tool::Select)
     }
 
     /// 稳定的英文短名（小写），给自动化开关 `FPE_TOOL` 用。
@@ -94,7 +94,7 @@ impl Tool {
             Tool::Crater => "crater",
             Tool::Terrace => "terrace",
             Tool::River => "river",
-            Tool::Region => "region",
+            Tool::Select => "select",
         }
     }
 
@@ -108,7 +108,7 @@ impl Tool {
                 ToolGroup::Detail
             }
             Tool::River => ToolGroup::Vector,
-            Tool::Region => ToolGroup::Region,
+            Tool::Select => ToolGroup::Select,
         }
     }
 }
@@ -122,8 +122,8 @@ pub enum ToolGroup {
     Detail,
     /// 矢量要素：河流
     Vector,
-    /// 区域生成：框选后随机生成并融合
-    Region,
+    /// 通用选区：框选球面区域
+    Select,
 }
 
 #[cfg(test)]
@@ -142,11 +142,11 @@ mod tests {
         for tool in Tool::ALL {
             assert_eq!(
                 tool.sculpts_height(),
-                !matches!(tool, Tool::River | Tool::Region)
+                !matches!(tool, Tool::River | Tool::Select)
             );
         }
-        assert!(Tool::Region.is_region());
-        assert!(!Tool::River.is_region() && !Tool::Raise.is_region());
+        assert!(Tool::Select.is_select());
+        assert!(!Tool::River.is_select() && !Tool::Raise.is_select());
     }
 
     #[test]

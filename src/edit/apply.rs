@@ -1,4 +1,4 @@
-//! 落笔算子：一次 dab 如何修改高度场。
+﻿//! 落笔算子：一次 dab 如何修改高度场。
 //!
 //! 只做纯计算 + 改写 `HeightField`，不碰 GPU/窗口，因此可以完整单测。
 //!
@@ -250,7 +250,7 @@ pub fn apply_dab_recorded(
                         let k = (strength.mix * w).clamp(0.0, 1.0);
                         h + (target - h) * k
                     }
-                    Tool::River | Tool::Region => h,
+                    Tool::River | Tool::Select => h,
                 };
                 face_height.set(x, y, range.to_u16(new_h));
                 changed = changed.union(DirtyRect::texel(x as u32, y as u32));

@@ -83,6 +83,8 @@ pub struct Editor {
     pub view_dirty: bool,
     /// 请求重新生成地形（每帧开头消费）。
     pub regenerate: bool,
+    /// 是否打开「区域生成」窗口（使用通用选区，窗口内按钮才置 `region_requested`）。
+    pub show_region_dialog: bool,
     /// 是否打开「生成选项」窗口（只有窗口里的确认按钮会置 `regenerate`）。
     pub show_generation_options: bool,
     // --- 分层设色（类似 PS 渐变条的色带；只影响着色，不触发重新生成）---
@@ -100,7 +102,7 @@ pub struct Editor {
     pub palette_notice: Option<(bool, String)>,
     // --- 区域生成（框选球面上一块区域 → 随机生成并平滑融合进周边地形）---
     /// 当前框选的球面选区（锚定在球面方向与相机快照上，与屏幕像素无关）。
-    pub region_mask: Option<RegionMask>,
+    pub selection: Option<RegionMask>,
     /// 区域生成参数（种子 / 风格 / 起伏 / 融合带宽度）。
     pub region_params: RegionParams,
     /// 请求执行一次区域生成（每帧开头消费）。
@@ -171,6 +173,7 @@ impl Default for Editor {
             view_focal_mm: crate::render::camera::DEFAULT_FOCAL_MM,
             view_dirty: false,
             regenerate: false,
+            show_region_dialog: false,
             show_generation_options: false,
             palette: HypsometricScheme::default(),
             palette_dirty: false,
@@ -178,7 +181,7 @@ impl Default for Editor {
             selected_palette_stop: 0,
             palette_io_path: "exports/palette.json".to_string(),
             palette_notice: None,
-            region_mask: None,
+            selection: None,
             region_params: RegionParams::default(),
             region_requested: false,
             region_notice: None,

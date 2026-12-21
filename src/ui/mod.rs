@@ -32,10 +32,6 @@ fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, palette: &Hypsometr
 }
 
 /// 只读渐变预览条（右侧面板 / 方案窗口用）。
-fn draw_gradient_preview(ui: &mut egui::Ui, palette: &HypsometricScheme, size: egui::Vec2) {
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    paint_gradient(&ui.painter_at(rect), rect, palette);
-}
 
 /// 在渐变条上找离光标最近的色标（命中半径 14 px）。
 fn nearest_palette_stop(stops: &[ColorStop], rect: egui::Rect, px: f32) -> Option<usize> {
@@ -69,55 +65,10 @@ fn random_seed() -> u32 {
     }
 }
 
-/// 右侧面板的「区域生成」区（仅在选中区域工具时显示）。
-fn draw_region_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor, export_busy: bool) {
-    use crate::gen::region::RegionPreset;
-
-    ui.heading(lang.t("region.title"));
-    ui.label(lang.t("region.hint"));
-    ui.add_space(4.0);
-
-    ui.horizontal(|ui| {
-        ui.label(lang.t("region.seed"));
-        ui.add(egui::DragValue::new(&mut editor.region_params.seed).speed(1.0));
-        if ui.button(lang.t("region.random")).clicked() {
-            editor.region_params.seed = random_seed();
-        }
-    });
-
-    ui.label(lang.t("region.preset"));
-    let current = editor.region_params.preset;
-    egui::ComboBox::from_id_salt("region_preset")
-        .selected_text(lang.t(current.label_key()))
-        .show_ui(ui, |ui| {
-            for preset in RegionPreset::ALL {
-                let selected = editor.region_params.preset == preset;
-                if ui.selectable_label(selected, lang.t(preset.label_key())).clicked()
-                    && !selected
-                {
-                    preset.apply_to(&mut editor.region_params);
-                }
-            }
-        });
-
-    ui.label(lang.t("region.relief"));
-    ui.add(
-        egui::Slider::new(&mut editor.region_params.relief_m, 100.0..=8_000.0).suffix(" m"),
-    );
-    ui.label(lang.t("region.ridge"));
-    ui.add(egui::Slider::new(&mut editor.region_params.ridge, 0.0..=1.0));
-    ui.label(lang.t("region.offset"));
-    ui.add(
-        egui::Slider::new(&mut editor.region_params.offset_m, -4_000.0..=4_000.0).suffix(" m"),
-    );
-    ui.label(lang.t("region.blend"));
-    ui.add(
-        egui::Slider::new(&mut editor.region_params.blend_frac, 0.05..=0.45)
-            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-    );
-
-    ui.separator();
-    match &editor.region_mask {
+/// 右侧上下文面板：通用选区（任意工具下都显示选区状态与入口）。
+fn draw_selection_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
+    ui.heading(lang.t("selection.title"));
+    match &editor.selection {
         Some(mask) => {
             let (w, h) = mask.size_deg();
             ui.label(format!(
@@ -128,29 +79,25 @@ fn draw_region_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor, export
             ));
         }
         None => {
-            ui.label(lang.t("region.none"));
+            ui.label(lang.t("selection.none"));
         }
     }
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
-                editor.region_mask.is_some(),
-                egui::Button::new(lang.t("region.clear")),
+                editor.selection.is_some(),
+                egui::Button::new(lang.t("selection.clear")),
             )
             .clicked()
         {
-            editor.region_mask = None;
+            editor.selection = None;
             editor.region_notice = None;
         }
-        let can_generate =
-            editor.region_mask.is_some() && !export_busy && !editor.region_requested;
-        let resp = ui
-            .add_enabled(can_generate, egui::Button::new(lang.t("region.generate")))
-            .on_disabled_hover_text(lang.t("region.busy"));
-        if resp.clicked() {
-            editor.region_requested = true;
+        if ui.button(lang.t("region.open")).clicked() {
+            editor.show_region_dialog = true;
         }
     });
+    ui.label(lang.t("selection.hint"));
     if let Some((ok, msg)) = &editor.region_notice {
         let color = if *ok {
             egui::Color32::from_rgb(120, 200, 140)
@@ -180,17 +127,83 @@ pub fn draw_ui(
             // MenuBar 会占满可用宽度，必须放进固定宽度的子区域，否则后面的
             // 顶栏按钮会被挤到窗口外。
             ui.allocate_ui_with_layout(
-                egui::vec2(88.0, ui.available_height()),
+                egui::vec2(260.0, ui.available_height()),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     egui::MenuBar::new().ui(ui, |ui| {
-                        ui.menu_button(lang.t("menu.generate"), |ui| {
+                        ui.menu_button(lang.t("menu.file"), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !export_busy,
+                                    egui::Button::new(lang.t("menu.export")),
+                                )
+                                .clicked()
+                            {
+                                editor.export_requested = true;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button(lang.t("menu.edit"), |ui| {
+                            if ui
+                                .add_enabled(
+                                    editor.undo.can_undo() && !export_busy,
+                                    egui::Button::new(lang.t("menu.undo")),
+                                )
+                                .clicked()
+                            {
+                                editor.undo_requested = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    editor.undo.can_redo() && !export_busy,
+                                    egui::Button::new(lang.t("menu.redo")),
+                                )
+                                .clicked()
+                            {
+                                editor.redo_requested = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    editor.selection.is_some(),
+                                    egui::Button::new(lang.t("menu.clear_selection")),
+                                )
+                                .clicked()
+                            {
+                                editor.selection = None;
+                                editor.region_notice = None;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button(lang.t("menu.terrain"), |ui| {
                             if ui.button(lang.t("menu.generate_options")).clicked() {
                                 editor.show_generation_options = true;
                                 ui.close();
                             }
                             if ui.button(lang.t("menu.river_options")).clicked() {
                                 editor.show_river_options = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(lang.t("menu.region_dialog")).clicked() {
+                                editor.show_region_dialog = true;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button(lang.t("menu.view"), |ui| {
+                            if ui.button(lang.t("menu.palette")).clicked() {
+                                editor.show_palette_editor = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(lang.t("action.reset_north")).clicked() {
+                                editor.reset_north = true;
+                                ui.close();
+                            }
+                            if ui.button(lang.t("action.reset_view")).clicked() {
+                                editor.reset_view = true;
                                 ui.close();
                             }
                         });
@@ -368,10 +381,8 @@ pub fn draw_ui(
             .auto_shrink([false, false])
             .show(ui, |ui| {
         ui.add_space(4.0);
-        if editor.tool.is_region() {
-            draw_region_panel(ui, lang, editor, export_busy);
-            ui.separator();
-        }
+        draw_selection_panel(ui, lang, editor);
+        ui.separator();
         ui.heading(lang.t("view.title"));
         ui.add_space(4.0);
 
@@ -497,20 +508,6 @@ pub fn draw_ui(
             ));
             ui.small(format!("{}: {}", lang.t("export.output"), r.dir));
         }
-
-        // --- 分层设色：入口 + 渐变预览（点开窗口里像 PS 渐变条一样编辑）---
-        ui.separator();
-        ui.heading(lang.t("palette.title"));
-        ui.label(format!(
-            "{}: {}",
-            lang.t("palette.current"),
-            editor.palette.name
-        ));
-        let w = ui.available_width().min(220.0).max(120.0);
-        draw_gradient_preview(ui, &editor.palette, egui::vec2(w, 16.0));
-        if ui.button(lang.t("palette.edit")).clicked() {
-            editor.show_palette_editor = true;
-        }
             });
     });
 
@@ -591,6 +588,101 @@ pub fn draw_ui(
             });
         });
     editor.show_generation_options = show_options && !close_options;
+
+    // 区域生成窗口：使用通用选区，参数调整不触发写入，只有「生成区域」才置位。
+    let mut show_region = editor.show_region_dialog;
+    let mut close_region = false;
+    egui::Window::new(lang.t("region.window.title"))
+        .open(&mut show_region)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(360.0)
+        .show(&ctx, |ui| {
+            use crate::gen::region::RegionPreset;
+            ui.label(lang.t("region.hint"));
+            ui.separator();
+            match &editor.selection {
+                Some(mask) => {
+                    let (w, h) = mask.size_deg();
+                    ui.label(format!(
+                        "{}: {:.1}° × {:.1}°",
+                        lang.t("region.selected"),
+                        w,
+                        h
+                    ));
+                }
+                None => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 180, 110),
+                        lang.t("region.need_selection"),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(lang.t("region.seed"));
+                ui.add(egui::DragValue::new(&mut editor.region_params.seed).speed(1.0));
+                if ui.button(lang.t("region.random")).clicked() {
+                    editor.region_params.seed = random_seed();
+                }
+            });
+            ui.label(lang.t("region.preset"));
+            let current = editor.region_params.preset;
+            egui::ComboBox::from_id_salt("region_preset_dialog")
+                .selected_text(lang.t(current.label_key()))
+                .show_ui(ui, |ui| {
+                    for preset in RegionPreset::ALL {
+                        let selected = editor.region_params.preset == preset;
+                        if ui
+                            .selectable_label(selected, lang.t(preset.label_key()))
+                            .clicked()
+                            && !selected
+                        {
+                            preset.apply_to(&mut editor.region_params);
+                        }
+                    }
+                });
+            ui.label(lang.t("region.relief"));
+            ui.add(
+                egui::Slider::new(&mut editor.region_params.relief_m, 100.0..=8_000.0)
+                    .suffix(" m"),
+            );
+            ui.label(lang.t("region.ridge"));
+            ui.add(egui::Slider::new(&mut editor.region_params.ridge, 0.0..=1.0));
+            ui.label(lang.t("region.offset"));
+            ui.add(
+                egui::Slider::new(&mut editor.region_params.offset_m, -4_000.0..=4_000.0)
+                    .suffix(" m"),
+            );
+            ui.label(lang.t("region.blend"));
+            ui.add(
+                egui::Slider::new(&mut editor.region_params.blend_frac, 0.05..=0.45)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            );
+            if let Some((ok, msg)) = &editor.region_notice {
+                let color = if *ok {
+                    egui::Color32::from_rgb(120, 200, 140)
+                } else {
+                    egui::Color32::from_rgb(230, 120, 110)
+                };
+                ui.colored_label(color, msg);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(lang.t("region.close")).clicked() {
+                    close_region = true;
+                }
+                let can_generate =
+                    editor.selection.is_some() && !export_busy && !editor.region_requested;
+                let resp = ui
+                    .add_enabled(can_generate, egui::Button::new(lang.t("region.generate")))
+                    .on_disabled_hover_text(lang.t("region.busy"));
+                if resp.clicked() {
+                    editor.region_requested = true;
+                }
+            });
+        });
+    editor.show_region_dialog = show_region && !close_region;
 
     // 河流生成窗口（第二步）：调整参数不触发模拟，只有「生成河流」才置位。
     let mut show_river = editor.show_river_options;

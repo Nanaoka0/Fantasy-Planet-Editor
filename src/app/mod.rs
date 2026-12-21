@@ -183,7 +183,7 @@ impl ApplicationHandler for App {
                     // 点在界面上时交给 egui，不动地形。
                     if pressed {
                         if !consumed {
-                            if self.editor.tool.is_region() {
+                            if self.editor.tool.is_select() {
                                 session.begin_region_drag();
                             } else {
                                 session.begin_stroke();
@@ -207,8 +207,8 @@ impl ApplicationHandler for App {
                             // Esc：先取消正在进行的框选，否则清除已定选区。
                             if session.is_region_dragging() {
                                 session.cancel_region_drag();
-                            } else if self.editor.region_mask.is_some() {
-                                self.editor.region_mask = None;
+                            } else if self.editor.selection.is_some() {
+                                self.editor.selection = None;
                                 self.editor.region_notice = None;
                             }
                         }

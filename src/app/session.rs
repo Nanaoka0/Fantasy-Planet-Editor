@@ -541,7 +541,7 @@ impl Session {
         let y1 = 1.0 - 2.0 * min_y / h;
         match RegionMask::from_screen_rect(self.region_camera_view(), [x0, y0, x1, y1]) {
             Some(mask) => {
-                editor.region_mask = Some(mask);
+                editor.selection = Some(mask);
                 editor.region_notice = None;
             }
             None => {
@@ -554,7 +554,7 @@ impl Session {
     /// 执行一次区域生成：只改选区内高度场、平滑融合边界，并作为一步撤销记录。
     fn run_region(&mut self, editor: &mut Editor, lang: &Lang) {
         editor.region_requested = false;
-        let Some(mask) = editor.region_mask.clone() else {
+        let Some(mask) = editor.selection.clone() else {
             editor.region_notice = Some((false, lang.t("region.no_selection").to_string()));
             return;
         };
@@ -1132,6 +1132,7 @@ impl Session {
                 if let Ok(open) = std::env::var("FPE_OPEN") {
                     match open.as_str() {
                         "river" => editor.show_river_options = true,
+                        "region" => editor.show_region_dialog = true,
                         "gen" => editor.show_generation_options = true,
                         "palette" => editor.show_palette_editor = true,
                         _ => {}
@@ -1204,7 +1205,7 @@ impl Session {
             static APPLIED: AtomicBool = AtomicBool::new(false);
             if !APPLIED.swap(true, Ordering::Relaxed) {
                 if let Some((x0, y0, x1, y1)) = demo_region_rect() {
-                    editor.tool = crate::edit::Tool::Region;
+                    editor.tool = crate::edit::Tool::Select;
                     if let Some(preset) = demo_region_preset() {
                         preset.apply_to(&mut editor.region_params);
                     }
@@ -1321,7 +1322,7 @@ impl Session {
             .handle_platform_output(&self.window, full_output.platform_output);
 
         // 区域选区叠加层：拖拽中的屏幕矩形 + 已定选区在球面上的投影轮廓。
-        if self.region_drag.is_some() || editor.region_mask.is_some() {
+        if self.region_drag.is_some() || editor.selection.is_some() {
             let ppp = full_output.pixels_per_point.max(0.01);
             let screen_w = self.config.width.max(1) as f32;
             let screen_h = self.config.height.max(1) as f32;
@@ -1348,7 +1349,7 @@ impl Session {
                     egui::StrokeKind::Inside,
                 );
             }
-            if let Some(mask) = &editor.region_mask {
+            if let Some(mask) = &editor.selection {
                 let aspect = screen_w / screen_h;
                 let vp = self.camera.view_proj(aspect);
                 let r = self.camera.planet_radius.max(1e-3);
