@@ -4,6 +4,7 @@ pub mod bake;
 pub mod cube;
 pub mod equirect;
 pub mod height;
+pub mod mask;
 pub mod material;
 pub mod mesh;
 pub mod noise;

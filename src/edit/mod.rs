@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod brush;
+pub mod layers;
 pub mod region;
 pub mod river;
 pub mod tool;

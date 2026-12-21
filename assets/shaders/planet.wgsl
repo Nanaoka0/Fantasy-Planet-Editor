@@ -11,6 +11,8 @@ struct Uniforms {
     planet: vec4<f32>,
     // x: 网格分辨率(四边形数)
     grid: vec4<f32>,
+    // x: 视图模式（0 = 星球，1 = 蒙版），其余备用
+    flags: vec4<f32>,
     // 分层设色查找表：256 级线性 RGB（与 CPU palette::lut().linear_rgba() 一致）
     palette: array<vec4<f32>, 256>,
 };
@@ -18,6 +20,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var height_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var height_sampler: sampler;
+@group(0) @binding(3) var mask_tex: texture_2d_array<f32>;
 
 const PI: f32 = 3.14159265359;
 
@@ -67,6 +70,10 @@ fn dir_from_face(face: u32, s: f32, t: f32) -> vec3<f32> {
 
 fn sample_height(face: u32, uv: vec2<f32>) -> f32 {
     return textureSampleLevel(height_tex, height_sampler, uv, i32(face), 0.0).r;
+}
+
+fn sample_mask(face: u32, uv: vec2<f32>) -> f32 {
+    return textureSampleLevel(mask_tex, height_sampler, uv, i32(face), 0.0).r;
 }
 
 struct VsOut {
@@ -163,6 +170,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let lat = abs(dir.y); // 0 赤道，1 两极
     // 雪 / 冰的颜色取色带最高端（默认方案里是雪白）。
     let peak = palette_at(1.0);
+
+    // --- 蒙版模式：以热力色显示当前图层的「强度 × 蒙版权重」 ---
+    if (u.flags.x > 0.5) {
+        let w = clamp(sample_mask(in.face, in.uv), 0.0, 1.0);
+        let low = vec3<f32>(0.02, 0.03, 0.07);
+        let mid = vec3<f32>(0.62, 0.20, 0.05);
+        let high = vec3<f32>(1.0, 0.88, 0.48);
+        var col = mix(low, mid, smoothstep01(0.0, 0.5, w));
+        col = mix(col, high, smoothstep01(0.5, 1.0, w));
+        let sun = normalize(u.sun_dir.xyz);
+        let ndl = max(dot(n, sun), 0.0);
+        col = col * (0.32 + 0.68 * (ndl * 0.85 + 0.15));
+        return vec4<f32>(col / (col + vec3<f32>(1.0)), 1.0);
+    }
 
     // --- 分层设色：按海拔查自定义色带，与 CPU `material::albedo` 同一套规则 ---
     var color = palette_at(clamp(0.5 + alt / ELEVATION_SPAN_M, 0.0, 1.0));

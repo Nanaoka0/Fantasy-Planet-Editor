@@ -7,6 +7,7 @@ use crate::edit::brush::Brush;
 use crate::edit::undo::UndoStack;
 pub use crate::edit::Tool;
 use crate::gen::hydrology::{RiverPreset, RiverSimParams};
+use crate::gen::layers::LayerStack;
 use crate::gen::region::RegionParams;
 use crate::gen::terrain::{
     PlanetKind, TerrainParams, DEFAULT_CONTINENT_COUNT, DEFAULT_LAND_FRACTION,
@@ -16,6 +17,40 @@ use crate::planet::bake::ExportPreset;
 use crate::planet::palette::HypsometricScheme;
 use crate::planet::region::RegionMask;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
+
+/// 视图模式：星球模式（现有 3D 球体）与蒙版模式（以热力/灰度显示当前图层蒙版权重）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Planet,
+    Mask,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 2] = [ViewMode::Planet, ViewMode::Mask];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            ViewMode::Planet => "view.mode.planet",
+            ViewMode::Mask => "view.mode.mask",
+        }
+    }
+
+    pub fn debug_name(self) -> &'static str {
+        match self {
+            ViewMode::Planet => "planet",
+            ViewMode::Mask => "mask",
+        }
+    }
+
+    pub fn parse_debug(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "planet" => Some(ViewMode::Planet),
+            "mask" => Some(ViewMode::Mask),
+            _ => None,
+        }
+    }
+}
 
 /// 一次导出的结果摘要，供状态栏显示。纯数据，与 `export` 适配层解耦。
 #[derive(Clone, Debug, PartialEq)]
@@ -120,6 +155,20 @@ pub struct Editor {
     pub river_requested: bool,
     /// 最近一次河流生成的提示：`Some((成功, 文案))`。
     pub river_notice: Option<(bool, String)>,
+    // --- 图层系统（非破坏性图层栈；只有「开启模拟」才写回高度场）---
+    /// 图层栈（河流 / 风蚀 / 冰川 + 每层参数与蒙版）。
+    pub layers: LayerStack,
+    /// 请求执行一次图层模拟（每帧开头消费）。
+    pub sim_requested: bool,
+    /// 最近一次图层模拟的提示：`Some((成功, 文案))`。
+    pub sim_notice: Option<(bool, String)>,
+    // --- 视图模式（星球 / 蒙版）---
+    /// 当前视图模式。
+    pub view_mode: ViewMode,
+    /// 蒙版模式下手绘时是否擦除（否则叠加绘制）。
+    pub mask_erase: bool,
+    /// 蒙版视图纹理需要刷新（图层/蒙版/选区/地形变化时置位）。
+    pub mask_view_dirty: bool,
     /// 请求重置视角。
     pub reset_view: bool,
     /// 请求回正：俯仰归零、正北朝上（位置不变）。
@@ -190,6 +239,12 @@ impl Default for Editor {
             show_river_options: false,
             river_requested: false,
             river_notice: None,
+            layers: LayerStack::with_defaults(),
+            sim_requested: false,
+            sim_notice: None,
+            view_mode: ViewMode::Planet,
+            mask_erase: false,
+            mask_view_dirty: true,
             reset_view: false,
             reset_north: false,
             undo_requested: false,

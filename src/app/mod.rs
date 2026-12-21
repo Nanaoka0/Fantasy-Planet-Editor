@@ -14,7 +14,7 @@
 pub mod editor;
 pub mod session;
 
-pub use editor::{Editor, Tool};
+pub use editor::{Editor, Tool, ViewMode};
 
 use std::sync::Arc;
 
@@ -183,7 +183,7 @@ impl ApplicationHandler for App {
                     // 点在界面上时交给 egui，不动地形。
                     if pressed {
                         if !consumed {
-                            if self.editor.tool.is_select() {
+                            if self.editor.tool.is_select() && self.editor.view_mode != ViewMode::Mask {
                                 session.begin_region_drag();
                             } else {
                                 session.begin_stroke();

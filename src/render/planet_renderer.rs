@@ -34,6 +34,8 @@ struct Uniforms {
     planet: [f32; 4],
     /// `x`: 网格四边形数
     grid: [f32; 4],
+    /// `x`: 视图模式（0 = 星球，1 = 蒙版），其余备用
+    flags: [f32; 4],
     palette: [[f32; 4]; crate::planet::palette::LUT_SIZE],
 }
 
@@ -48,9 +50,12 @@ pub struct PlanetRenderer {
     index_count: u32,
     height_tex: wgpu::Texture,
     height_view: wgpu::TextureView,
+    mask_tex: wgpu::Texture,
+    mask_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     depth_view: wgpu::TextureView,
     height_res: u32,
+    mask_res: u32,
     grid_quads: u32,
 }
 
@@ -99,6 +104,16 @@ impl PlanetRenderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -122,15 +137,18 @@ impl PlanetRenderer {
             ..Default::default()
         });
 
-        // 先建一张 1×1×6 的占位高度图，真正的数据由 `upload` 替换。
+        // 先建一张 1×1×6 的占位高度图/蒙版图，真正的数据由 `upload` 替换。
         let height_tex = create_height_texture(device, 1);
         let height_view = height_tex.create_view(&array_view_descriptor());
+        let mask_tex = create_mask_texture(device, 1);
+        let mask_view = mask_tex.create_view(&array_view_descriptor());
 
         let bind_group = make_bind_group(
             device,
             &bind_group_layout,
             &uniform_buf,
             &height_view,
+            &mask_view,
             &sampler,
         );
 
@@ -185,9 +203,12 @@ impl PlanetRenderer {
             index_count: index_count(DEFAULT_GRID_QUADS),
             height_tex,
             height_view,
+            mask_tex,
+            mask_view,
             sampler,
             depth_view,
             height_res: 1,
+            mask_res: 1,
             grid_quads: DEFAULT_GRID_QUADS,
         }
     }
@@ -217,6 +238,7 @@ impl PlanetRenderer {
             &self.bind_group_layout,
             &self.uniform_buf,
             &self.height_view,
+            &self.mask_view,
             &self.sampler,
         );
         self.height_res = res;
@@ -361,6 +383,62 @@ impl PlanetRenderer {
         );
     }
 
+    /// 上传六张蒙版权重图（f32，0..1，行优先）。分辨率变化时重建纹理。
+    pub fn upload_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        res: u32,
+        faces: &[Vec<f32>],
+    ) {
+        assert_eq!(faces.len(), 6, "必须正好六个面");
+        assert!(res > 0);
+        self.ensure_mask(device, res);
+        let row_bytes = res as usize * 4;
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let mut scratch = vec![0u8; padded_row * res as usize];
+        for (layer, face) in faces.iter().enumerate() {
+            assert_eq!(face.len(), (res as usize) * (res as usize), "蒙版面数据尺寸不符");
+            for (row, chunk) in face.chunks_exact(res as usize).enumerate() {
+                let dst = &mut scratch[row * padded_row..row * padded_row + row_bytes];
+                dst.copy_from_slice(bytemuck::cast_slice(chunk));
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.mask_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &scratch,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(res),
+                },
+                wgpu::Extent3d { width: res, height: res, depth_or_array_layers: 1 },
+            );
+        }
+    }
+
+    /// 保证蒙版纹理与该分辨率匹配（必要时重建纹理与 bind group）。
+    pub fn ensure_mask(&mut self, device: &wgpu::Device, res: u32) {
+        if res == self.mask_res {
+            return;
+        }
+        self.mask_tex = create_mask_texture(device, res);
+        self.mask_view = self.mask_tex.create_view(&array_view_descriptor());
+        self.bind_group = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buf,
+            &self.height_view,
+            &self.mask_view,
+            &self.sampler,
+        );
+        self.mask_res = res;
+    }
+
     /// 写入每帧的相机/星球/色带参数。必须在 `begin_render_pass` 之前调用。
     pub fn prepare(
         &self,
@@ -370,6 +448,7 @@ impl PlanetRenderer {
         sea_level_m: f32,
         aspect: f32,
         palette: &crate::planet::palette::HypsometricScheme,
+        view_mode: f32,
     ) {
         let eye = camera.eye();
         let lut = palette.lut();
@@ -379,21 +458,26 @@ impl PlanetRenderer {
             sun_dir: [0.55, 0.42, 0.72, 0.0],
             planet: [planet_radius_m, sea_level_m, 0.0, self.height_res as f32],
             grid: [self.grid_quads as f32, 0.0, 0.0, 0.0],
+            flags: [view_mode, 0.0, 0.0, 0.0],
             palette: *lut.linear_rgba(),
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
     /// 在已有的渲染通道里画星球（六面实例化，一次 draw）+ 水面。
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    ///
+    /// 蒙版模式下不画水面球壳，否则海洋上的蒙版权重会被半透明水色盖住。
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, show_water: bool) {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
 
         pass.set_pipeline(&self.pipeline);
         pass.draw_indexed(0..self.index_count, 0, 0..6);
 
-        pass.set_pipeline(&self.water_pipeline);
-        pass.draw_indexed(0..self.index_count, 0, 0..6);
+        if show_water {
+            pass.set_pipeline(&self.water_pipeline);
+            pass.draw_indexed(0..self.index_count, 0, 0..6);
+        }
     }
 }
 
@@ -500,6 +584,23 @@ fn create_height_texture(device: &wgpu::Device, res: u32) -> wgpu::Texture {
     })
 }
 
+fn create_mask_texture(device: &wgpu::Device, res: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("planet-mask"),
+        size: wgpu::Extent3d {
+            width: res,
+            height: res,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HEIGHT_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("planet-depth"),
@@ -523,6 +624,7 @@ fn make_bind_group(
     layout: &wgpu::BindGroupLayout,
     uniforms: &wgpu::Buffer,
     height: &wgpu::TextureView,
+    mask: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -540,6 +642,10 @@ fn make_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(mask),
             },
         ],
     })

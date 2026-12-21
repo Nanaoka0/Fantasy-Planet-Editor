@@ -6,18 +6,21 @@
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use crate::app::editor::{Editor, ExportSummary};
+use crate::app::editor::{Editor, ExportSummary, ViewMode};
 use crate::edit::apply::{apply_dab_recorded, DabStrength, StrokeCtx, NO_DIRTY};
 use crate::edit::brush::stroke_dabs;
+use crate::edit::layers::apply_layers;
 use crate::edit::region::apply_region;
 use crate::edit::river::apply_rivers;
 use crate::edit::undo::StrokeRecorder;
 use crate::export::{self, ExportOptions, ExportReport};
 use crate::gen::hydrology::RiverNetwork;
+use crate::gen::layers::{weight_grid, MaskSource};
 use crate::gen::pipeline;
 use crate::i18n::Lang;
-use crate::planet::cube::Face;
+use crate::planet::cube::{dir_from_texel, Face};
 use crate::planet::height::{DirtyRect, HeightField, HeightRange};
+use crate::planet::mask::{RasterMask, DEFAULT_PAINTED_RES};
 use crate::planet::pick::{self, Ray, Relief, SurfaceHit};
 use crate::planet::region::{CameraView, RegionMask};
 use crate::render::camera::OrbitCamera;
@@ -110,6 +113,8 @@ pub struct Session {
     stroke: Option<ActiveStroke>,
     /// 正在进行中的区域框选拖拽；`None` 表示没有在框选。
     region_drag: Option<RegionDrag>,
+    /// 蒙版绘制上一帧的球面方向（沿大圆补间）。
+    mask_last_dir: Option<Vec3>,
     /// 自动化截图用的「自动按住左键」截止时刻（仅 debug 构建）。
     #[cfg(debug_assertions)]
     demo_paint_until: Option<Instant>,
@@ -212,6 +217,7 @@ impl Session {
             painting: false,
             stroke: None,
             region_drag: None,
+            mask_last_dir: None,
             #[cfg(debug_assertions)]
             demo_paint_until: demo_paint_deadlines().0,
             #[cfg(debug_assertions)]
@@ -328,6 +334,7 @@ impl Session {
         editor.gen_on_gpu = gpu_ready;
         editor.river_edges = self.rivers.edges.len();
         editor.gen_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+        editor.mask_view_dirty = true;
 
         let t = generated.timings;
         println!(
@@ -543,6 +550,15 @@ impl Session {
             Some(mask) => {
                 editor.selection = Some(mask);
                 editor.region_notice = None;
+                editor.mask_view_dirty = true;
+                if editor
+                    .layers
+                    .layers
+                    .iter()
+                    .any(|l| l.mask.source == MaskSource::Selection)
+                {
+                    editor.layers.mark_dirty();
+                }
             }
             None => {
                 editor.region_notice = Some((false, lang.t("region.no_surface").to_string()));
@@ -592,6 +608,7 @@ impl Session {
         );
         self.update_minimap(editor);
         self.verify_height_upload();
+        editor.mask_view_dirty = true;
 
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let (w_deg, h_deg) = mask.size_deg();
@@ -656,6 +673,7 @@ impl Session {
         );
         self.update_minimap(editor);
         self.verify_height_upload();
+        editor.mask_view_dirty = true;
 
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let max_q = self
@@ -698,6 +716,187 @@ impl Session {
         self.egui_ctx.request_repaint();
     }
 
+    /// 执行一次图层栈模拟（界面「开启模拟」）：顺序跑所有启用图层，写回高度场并作为一步撤销。
+    fn run_layers(&mut self, editor: &mut Editor, lang: &Lang) {
+        editor.sim_requested = false;
+        if self.export_rx.is_some() || editor.export_running {
+            editor.sim_notice = Some((false, lang.t("sim.busy").to_string()));
+            return;
+        }
+        if editor.layers.enabled_count() == 0 {
+            editor.sim_notice = Some((false, lang.t("sim.no_layers").to_string()));
+            return;
+        }
+        let radius_m = editor.planet_radius_m;
+        let sea_level_m = editor.sea_level_m;
+        let selection = editor.selection.clone();
+        let started = Instant::now();
+        let Some(field) = Arc::get_mut(&mut self.heights) else {
+            editor.sim_notice = Some((false, lang.t("sim.busy").to_string()));
+            return;
+        };
+        let mut recorder = StrokeRecorder::new();
+        let applied = apply_layers(
+            field,
+            &editor.layers,
+            radius_m,
+            sea_level_m,
+            selection.as_ref(),
+            &mut recorder,
+        );
+        if applied.is_empty() {
+            editor.layers.dirty = false;
+            editor.mask_view_dirty = true;
+            editor.sim_notice = Some((false, lang.t("sim.no_change").to_string()));
+            println!(
+                "[sim] 图层栈模拟无量化变化 / 用时 {:.1} ms（模拟 {:.1} ms），撤销栈 {} 步",
+                started.elapsed().as_secs_f32() * 1000.0,
+                applied.sim_ms,
+                editor.undo.len(),
+            );
+            self.egui_ctx.request_repaint();
+            return;
+        }
+        let stroke = recorder.finish();
+        editor.undo.record(stroke);
+        if let Some(net) = applied.network {
+            self.rivers = net;
+            editor.river_edges = self.rivers.edges.len();
+        }
+
+        let rects = applied.rects;
+        let touched_faces = rects.iter().filter(|r| !r.is_empty()).count();
+        self.upload_rects(
+            rects
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| (!r.is_empty()).then_some((Face::ALL[i], *r))),
+        );
+        self.update_minimap(editor);
+        self.verify_height_upload();
+        editor.layers.dirty = false;
+        editor.mask_view_dirty = true;
+
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        let detail: Vec<String> = applied
+            .layers
+            .iter()
+            .map(|r| {
+                let name = if r.name.is_empty() {
+                    r.kind.debug_name().to_string()
+                } else {
+                    r.name.clone()
+                };
+                format!("{}#{}:{}texel/{:.0}ms", name, r.index, r.moved_texels, r.ms)
+            })
+            .collect();
+        println!(
+            "[sim] 图层 {} 个 / 改动 {} texel / {} 个面 / 用时 {:.1} ms（模拟 {:.1} ms）[{}]，撤销栈 {} 步",
+            applied.layers.len(),
+            applied.changed_texels,
+            touched_faces,
+            ms,
+            applied.sim_ms,
+            detail.join(" "),
+            editor.undo.len(),
+        );
+        editor.sim_notice = Some((
+            true,
+            format!(
+                "{} · {} texel · {:.0} ms",
+                lang.t("sim.ok"),
+                applied.changed_texels,
+                ms
+            ),
+        ));
+        self.egui_ctx.request_repaint();
+    }
+
+    /// 重新计算并上传「当前选中图层的强度 × 蒙版权重」到 GPU（蒙版模式显示用）。
+    fn update_mask_texture(&mut self, editor: &Editor) {
+        const MASK_RES: u32 = 128;
+        let r = MASK_RES as usize;
+        let faces_low: Vec<Vec<f32>> = Face::ALL
+            .iter()
+            .map(|&face| {
+                let mut data = vec![0.0f32; r * r];
+                for y in 0..MASK_RES {
+                    for x in 0..MASK_RES {
+                        let d = dir_from_texel(face, x as i32, y as i32, MASK_RES);
+                        data[y as usize * r + x as usize] = self.heights.height_m(d);
+                    }
+                }
+                data
+            })
+            .collect();
+        let weights = match editor.layers.selected() {
+            Some(layer) => weight_grid(
+                layer,
+                &faces_low,
+                MASK_RES,
+                editor.planet_radius_m,
+                editor.sea_level_m,
+                editor.selection.as_ref(),
+            ),
+            None => (0..6).map(|_| vec![0.0f32; r * r]).collect(),
+        };
+        self.planet
+            .upload_mask(&self.device, &self.queue, MASK_RES, &weights);
+    }
+
+    /// 蒙版模式：按住左键在当前选中图层的手绘蒙版上绘制/擦除。
+    fn apply_mask_brush(&mut self, editor: &mut Editor, hover: Option<SurfaceHit>, dt: f32) {
+        if self.export_rx.is_some() {
+            return;
+        }
+        if !self.painting {
+            self.mask_last_dir = None;
+            return;
+        }
+        let Some(hit) = hover else {
+            return;
+        };
+        let dir = hit.dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return;
+        }
+        let radius_rad = editor.brush.angular_radius(editor.planet_radius_m);
+        let erase = editor.mask_erase;
+        let dt = dt.clamp(0.0, MAX_STEP_SECONDS);
+        let spacing = (radius_rad * 0.25).max(1e-6);
+        let mut dabs: Vec<Vec3> = match self.mask_last_dir {
+            Some(prev) => stroke_dabs(prev, dir, spacing),
+            None => vec![dir],
+        };
+        if dabs.is_empty() {
+            dabs.push(dir);
+        }
+        let n = dabs.len() as f32;
+        let amount = (3.0 * dt / n).clamp(0.01, 0.5) * if erase { -1.0 } else { 1.0 };
+        let changed = {
+            let Some(layer) = editor.layers.selected_mut() else {
+                return;
+            };
+            if layer.mask.source != MaskSource::Painted {
+                return;
+            }
+            let painted = layer
+                .mask
+                .painted
+                .get_or_insert_with(|| RasterMask::new(DEFAULT_PAINTED_RES));
+            let mut changed = 0usize;
+            for dab in &dabs {
+                changed += painted.paint_dab(*dab, radius_rad, amount);
+            }
+            changed
+        };
+        self.mask_last_dir = Some(dir);
+        if changed > 0 {
+            editor.layers.mark_dirty();
+            editor.mask_view_dirty = true;
+        }
+    }
+
     /// 每帧把「按住左键 + 当前命中点」翻译成一次或多次 dab。
     ///
     /// - 起步时以命中点为笔刷中心立刻来一下，不用等鼠标移动；
@@ -707,7 +906,7 @@ impl Session {
     ///
     /// 抬笔时把整笔的 tile 快照交给 `Editor::undo`。
     fn apply_brush(&mut self, editor: &mut Editor, hover: Option<SurfaceHit>, dt: f32) {
-        if self.export_rx.is_some() {
+        if self.export_rx.is_some() || editor.view_mode == ViewMode::Mask {
             return;
         }
         if !self.painting || !editor.tool.sculpts_height() {
@@ -723,6 +922,7 @@ impl Session {
                     );
                     editor.undo.record(stroke);
                     self.verify_height_upload();
+                    editor.mask_view_dirty = true;
                 }
             }
             return;
@@ -797,6 +997,9 @@ impl Session {
         self.upload_rects(dirty.iter().enumerate().filter_map(|(i, r)| {
             (!r.is_empty()).then_some((Face::ALL[i], *r))
         }));
+        if dirty.iter().any(|r| !r.is_empty()) {
+            editor.mask_view_dirty = true;
+        }
     }
 
     /// 把 CPU 高度场里的若干矩形增量上传到 GPU 高度纹理。
@@ -1080,6 +1283,11 @@ impl Session {
             self.run_rivers(editor, lang);
         }
 
+        // 图层栈模拟（界面「开启模拟」）：顺序执行启用图层，一步撤销。
+        if std::mem::take(&mut editor.sim_requested) {
+            self.run_layers(editor, lang);
+        }
+
         // 自动化验证：`FPE_RIVER=1` 启动后自动执行一次河流生成（仅 debug 构建）。
         #[cfg(debug_assertions)]
         {
@@ -1087,6 +1295,10 @@ impl Session {
             static RIVER_APPLIED: AtomicBool = AtomicBool::new(false);
             if !RIVER_APPLIED.swap(true, Ordering::Relaxed) && demo_river_enabled() {
                 editor.river_requested = true;
+            }
+            static SIM_TRIGGERED: AtomicBool = AtomicBool::new(false);
+            if !SIM_TRIGGERED.swap(true, Ordering::Relaxed) && demo_sim_enabled() {
+                editor.sim_requested = true;
             }
         }
 
@@ -1137,6 +1349,27 @@ impl Session {
                         "palette" => editor.show_palette_editor = true,
                         _ => {}
                     }
+                }
+                if let Some(kind) = demo_layer() {
+                    let mut stack = crate::gen::layers::LayerStack::default();
+                    stack.add(kind);
+                    stack.dirty = false;
+                    editor.layers = stack;
+                }
+                if let Some(src) = demo_mask_source() {
+                    if let Some(layer) = editor.layers.selected_mut() {
+                        layer.mask.source = src;
+                        if src == MaskSource::Painted {
+                            let mut m = RasterMask::new(DEFAULT_PAINTED_RES);
+                            m.paint_dab(self.camera.target(), 0.42, 1.0);
+                            layer.mask.painted = Some(m);
+                        }
+                    }
+                    editor.mask_view_dirty = true;
+                }
+                if let Some(mode) = demo_view_mode() {
+                    editor.view_mode = mode;
+                    editor.mask_view_dirty = true;
                 }
             }
         }
@@ -1237,6 +1470,7 @@ impl Session {
                 if let Some(rects) = editor.undo.undo(field) {
                     self.upload_rects(rects);
                     self.verify_height_upload();
+                    editor.mask_view_dirty = true;
                 }
             }
         }
@@ -1245,6 +1479,7 @@ impl Session {
                 if let Some(rects) = editor.undo.redo(field) {
                     self.upload_rects(rects);
                     self.verify_height_upload();
+                    editor.mask_view_dirty = true;
                 }
             }
         }
@@ -1275,7 +1510,12 @@ impl Session {
 
         // 笔刷：按住左键 → 改 CPU 高度场 → 脏矩形增量上传 GPU。
         // 放在光标更新之前，圆环这一帧就能贴到刚刷出来的地形上。
-        self.apply_brush(editor, hover, dt);
+        // 蒙版模式下左键改为绘制当前图层的手绘蒙版，不改高度场。
+        if editor.view_mode == ViewMode::Mask {
+            self.apply_mask_brush(editor, hover, dt);
+        } else {
+            self.apply_brush(editor, hover, dt);
+        }
 
         editor.hover_elev_m = hover.map(|h| h.height_m);
         match hover {
@@ -1378,6 +1618,11 @@ impl Session {
         // 界面里的视角滑块在本帧生效，再把相机状态回写给状态栏/滑块显示。
         self.sync_view(editor);
 
+        // 蒙版视图纹理：只在蒙版模式且被标脏时重算（UI 在本帧里改图层/蒙版也会置位）。
+        if editor.view_mode == ViewMode::Mask && std::mem::take(&mut editor.mask_view_dirty) {
+            self.update_mask_texture(editor);
+        }
+
         let paint_jobs = self
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
@@ -1409,6 +1654,7 @@ impl Session {
         );
 
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let mask_mode = editor.view_mode == ViewMode::Mask;
         self.planet.prepare(
             &self.queue,
             &self.camera,
@@ -1416,6 +1662,7 @@ impl Session {
             editor.sea_level_m,
             aspect,
             &editor.palette,
+            if mask_mode { 1.0 } else { 0.0 },
         );
         self.cursor.prepare(&self.queue, &self.camera, aspect);
 
@@ -1454,7 +1701,7 @@ impl Session {
                 multiview_mask: None,
             });
             let mut pass = pass.forget_lifetime();
-            self.planet.draw(&mut pass);
+            self.planet.draw(&mut pass, !mask_mode);
             // 光标画在水面之后：海里也能看见；深度测试会被山挡住
             self.cursor.draw(&mut pass);
         }
@@ -1491,6 +1738,66 @@ impl Session {
         // egui 0.38 要求显式消费完增量，否则 TexturesDelta 的 Drop 会 panic
         full_output.textures_delta.clear();
     }
+}
+
+/// 读取 `FPE_SIM=1`：启动后自动执行一次图层栈模拟（仅 debug 构建）。
+#[cfg(debug_assertions)]
+fn demo_sim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FPE_SIM").is_some())
+}
+
+/// 读取 `FPE_LAYER=river|wind|glacial`：只保留该类型的一个图层（仅 debug 构建）。
+#[cfg(debug_assertions)]
+fn demo_layer() -> Option<crate::gen::layers::LayerKind> {
+    use std::sync::OnceLock;
+    static LAYER: OnceLock<Option<crate::gen::layers::LayerKind>> = OnceLock::new();
+    *LAYER.get_or_init(|| {
+        let name = std::env::var("FPE_LAYER").ok()?;
+        let kind = crate::gen::layers::LayerKind::parse_debug(&name);
+        if kind.is_none() {
+            eprintln!("[layer] 未知的 FPE_LAYER: {name}");
+        }
+        kind
+    })
+}
+
+/// 读取 `FPE_MASK=none|selection|painted|elevation|slope|landsea`：设置选中图层的蒙版来源。
+#[cfg(debug_assertions)]
+fn demo_mask_source() -> Option<MaskSource> {
+    use std::sync::OnceLock;
+    static SOURCE: OnceLock<Option<MaskSource>> = OnceLock::new();
+    *SOURCE.get_or_init(|| {
+        let name = std::env::var("FPE_MASK").ok()?;
+        let src = match name.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(MaskSource::None),
+            "selection" => Some(MaskSource::Selection),
+            "painted" => Some(MaskSource::Painted),
+            "elevation" => Some(MaskSource::Elevation),
+            "slope" => Some(MaskSource::Slope),
+            "landsea" => Some(MaskSource::LandSea),
+            _ => None,
+        };
+        if src.is_none() {
+            eprintln!("[mask] 未知的 FPE_MASK: {name}");
+        }
+        src
+    })
+}
+
+/// 读取 `FPE_VIEW_MODE=planet|mask`：启动时切换视图模式（仅 debug 构建）。
+#[cfg(debug_assertions)]
+fn demo_view_mode() -> Option<ViewMode> {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<Option<ViewMode>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let name = std::env::var("FPE_VIEW_MODE").ok()?;
+        let mode = ViewMode::parse_debug(&name);
+        if mode.is_none() {
+            eprintln!("[view] 未知的 FPE_VIEW_MODE: {name}");
+        }
+        mode
+    })
 }
 
 /// 读取 `FPE_RIVER=1`：启动后自动执行一次河流生成（仅 debug 构建）。

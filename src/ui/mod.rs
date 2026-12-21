@@ -3,9 +3,11 @@
 //! 这一层只读 `app::Editor` 的状态、只写它的字段，不做任何计算。
 //! 所有文案走语言包（`i18n`），代码里不出现中文字面量。
 
-use crate::app::editor::{Editor, Tool};
+use crate::app::editor::{Editor, Tool, ViewMode};
+use crate::gen::layers::{LayerKind, LayerParams, MaskSource};
 use crate::i18n::Lang;
 use crate::planet::bake::ExportPreset;
+use crate::planet::mask::{RasterMask, DEFAULT_PAINTED_RES};
 use crate::planet::palette::{ColorStop, HypsometricScheme, MAX_STOPS, MIN_STOPS};
 
 /// 在给定矩形里画一条 256 级渐变（来自当前分层设色方案）。
@@ -62,6 +64,310 @@ fn random_seed() -> u32 {
         1
     } else {
         x
+    }
+}
+
+/// 右侧图层面板：图层栈（增/删/开关/排序/选中）、选中图层参数与蒙版、「开启模拟」按钮。
+fn draw_layers_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
+    ui.heading(lang.t("panel.layers"));
+    ui.horizontal(|ui| {
+        let can_sim = editor.layers.enabled_count() > 0
+            && !editor.export_running
+            && !editor.export_requested
+            && !editor.sim_requested;
+        if ui
+            .add_enabled(can_sim, egui::Button::new(lang.t("sim.run")))
+            .on_hover_text(lang.t("sim.hint"))
+            .clicked()
+        {
+            editor.sim_requested = true;
+        }
+        if editor.layers.dirty {
+            ui.colored_label(egui::Color32::from_rgb(230, 180, 110), lang.t("sim.dirty"));
+        }
+    });
+    if let Some((ok, msg)) = &editor.sim_notice {
+        let color = if *ok {
+            egui::Color32::from_rgb(120, 200, 140)
+        } else {
+            egui::Color32::from_rgb(230, 120, 110)
+        };
+        ui.colored_label(color, msg);
+    }
+    ui.add_space(4.0);
+
+    // --- 图层列表 ---
+    if editor.layers.layers.is_empty() {
+        ui.label(lang.t("layer.empty"));
+    } else {
+        let n = editor.layers.layers.len();
+        let mut any_changed = false;
+        let mut new_selected = editor.layers.selected;
+        for i in 0..n {
+            let layer = &mut editor.layers.layers[i];
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut layer.enabled, "")
+                    .on_hover_text(lang.t("layer.kind.river"))
+                    .changed()
+                {
+                    any_changed = true;
+                }
+                let title = if layer.name.trim().is_empty() {
+                    lang.t(layer.kind.label_key()).to_string()
+                } else {
+                    layer.name.clone()
+                };
+                let label = format!("{}. {}", i + 1, title);
+                if ui.selectable_label(new_selected == Some(i), label).clicked() {
+                    new_selected = Some(i);
+                }
+            });
+        }
+        if new_selected != editor.layers.selected {
+            editor.layers.selected = new_selected;
+            editor.mask_view_dirty = true;
+        }
+        if any_changed {
+            editor.layers.dirty = true;
+            editor.mask_view_dirty = true;
+        }
+    }
+
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("layer_add_kind")
+            .selected_text(lang.t("layer.add"))
+            .width(92.0)
+            .show_ui(ui, |ui| {
+                for kind in LayerKind::ALL {
+                    if ui.button(lang.t(kind.label_key())).clicked() {
+                        editor.layers.add(kind);
+                        editor.mask_view_dirty = true;
+                        ui.close();
+                    }
+                }
+            });
+        if ui
+            .add_enabled(
+                editor.layers.selected_index().is_some(),
+                egui::Button::new(lang.t("layer.remove")),
+            )
+            .clicked()
+        {
+            editor.layers.remove_selected();
+            editor.mask_view_dirty = true;
+        }
+    });
+    let sel = editor.layers.selected_index();
+    let can_up = sel.is_some_and(|i| i > 0);
+    let can_down = sel.is_some_and(|i| i + 1 < editor.layers.layers.len());
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(can_up, egui::Button::new(lang.t("layer.up")))
+            .clicked()
+        {
+            editor.layers.move_selected(-1);
+            editor.mask_view_dirty = true;
+        }
+        if ui
+            .add_enabled(can_down, egui::Button::new(lang.t("layer.down")))
+            .clicked()
+        {
+            editor.layers.move_selected(1);
+            editor.mask_view_dirty = true;
+        }
+    });
+
+    // --- 选中图层参数与蒙版 ---
+    if let Some(idx) = editor.layers.selected_index() {
+        ui.separator();
+        let mut changed = false;
+        {
+            let layer = &mut editor.layers.layers[idx];
+            ui.horizontal(|ui| {
+                ui.label(lang.t("layer.name"));
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut layer.name).desired_width(130.0))
+                    .changed();
+            });
+            ui.label(lang.t("layer.strength"));
+            changed |= ui
+                .add(egui::Slider::new(&mut layer.strength, 0.0..=1.0))
+                .changed();
+
+            match &mut layer.params {
+                LayerParams::River(p) => {
+                    ui.separator();
+                    ui.label(lang.t("river.precip"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.flow.precipitation_scale, 0.1..=5.0).logarithmic(true))
+                        .changed();
+                    ui.label(lang.t("river.runoff"));
+                    changed |= ui.add(egui::Slider::new(&mut p.flow.runoff, 0.05..=1.0)).changed();
+                    ui.label(lang.t("river.discharge_exp"));
+                    changed |= ui.add(egui::Slider::new(&mut p.flow.discharge_exp, 0.5..=1.5)).changed();
+                    changed |= ui
+                        .checkbox(&mut p.flow.use_climate, lang.t("river.climate"))
+                        .changed();
+                    ui.label(lang.t("river.incision"));
+                    changed |= ui.add(egui::Slider::new(&mut p.incision_rate, 0.0..=1.0)).changed();
+                    ui.label(lang.t("river.deposition"));
+                    changed |= ui.add(egui::Slider::new(&mut p.deposition_rate, 0.0..=1.0)).changed();
+                    ui.label(lang.t("river.iterations"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.iterations, 1..=20).integer())
+                        .changed();
+                    ui.label(lang.t("river.max_incision"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.max_incision_m, 5.0..=300.0).suffix(" m"))
+                        .changed();
+                    ui.label(lang.t("river.bank"));
+                    changed |= ui.add(egui::Slider::new(&mut p.bank_ratio, 0.8..=4.0)).changed();
+                    changed |= ui
+                        .checkbox(&mut p.respect_base_level, lang.t("river.base_level"))
+                        .changed();
+                }
+                LayerParams::Wind(p) => {
+                    ui.separator();
+                    ui.label(lang.t("layer.wind.direction"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.direction_deg, 0.0..=360.0).suffix("°"))
+                        .changed();
+                    ui.label(lang.t("layer.wind.intensity"));
+                    changed |= ui.add(egui::Slider::new(&mut p.intensity, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.wind.iterations"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.iterations, 1..=8).integer())
+                        .changed();
+                    ui.label(lang.t("layer.wind.max_change"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.max_change_m, 5.0..=120.0).suffix(" m"))
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(lang.t("layer.wind.seed"));
+                        changed |= ui.add(egui::DragValue::new(&mut p.seed).speed(1.0)).changed();
+                    });
+                }
+                LayerParams::Glacial(p) => {
+                    ui.separator();
+                    ui.label(lang.t("layer.glacial.snowline"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.snowline_m, 300.0..=5_500.0).suffix(" m"))
+                        .changed();
+                    ui.label(lang.t("layer.glacial.intensity"));
+                    changed |= ui.add(egui::Slider::new(&mut p.intensity, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.glacial.valley"));
+                    changed |= ui.add(egui::Slider::new(&mut p.valley_widen, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.glacial.max_incision"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.max_incision_m, 10.0..=600.0).suffix(" m"))
+                        .changed();
+                    ui.label(lang.t("layer.glacial.lat_falloff"));
+                    changed |= ui.add(egui::Slider::new(&mut p.lat_falloff, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.glacial.iterations"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.iterations, 1..=8).integer())
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(lang.t("layer.glacial.seed"));
+                        changed |= ui.add(egui::DragValue::new(&mut p.seed).speed(1.0)).changed();
+                    });
+                }
+            }
+
+            // --- 每层独立蒙版 ---
+            ui.separator();
+            ui.label(lang.t("layer.mask.title"));
+            ui.horizontal(|ui| {
+                ui.label(lang.t("layer.mask.source"));
+                egui::ComboBox::from_id_salt("layer_mask_source")
+                    .selected_text(lang.t(layer.mask.source.label_key()))
+                    .show_ui(ui, |ui| {
+                        for src in MaskSource::ALL {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut layer.mask.source,
+                                    src,
+                                    lang.t(src.label_key()),
+                                )
+                                .changed();
+                        }
+                    });
+            });
+            changed |= ui
+                .checkbox(&mut layer.mask.invert, lang.t("layer.mask.invert"))
+                .changed();
+            ui.label(lang.t("layer.mask.softness"));
+            changed |= ui
+                .add(egui::Slider::new(&mut layer.mask.softness, 0.0..=1.0))
+                .changed();
+            match layer.mask.source {
+                MaskSource::None => {}
+                MaskSource::Selection => {
+                    if editor.selection.is_none() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 180, 110),
+                            lang.t("layer.mask.selection_none"),
+                        );
+                    }
+                }
+                MaskSource::Painted => {
+                    if layer.mask.painted.is_none() {
+                        if ui.button(lang.t("layer.mask.painted_create")).clicked() {
+                            layer.mask.painted = Some(RasterMask::new(DEFAULT_PAINTED_RES));
+                            changed = true;
+                        }
+                    } else if ui.button(lang.t("layer.mask.painted_clear")).clicked() {
+                        if let Some(m) = &mut layer.mask.painted {
+                            m.clear();
+                        }
+                        changed = true;
+                    }
+                    ui.small(lang.t("layer.mask.painted_hint"));
+                }
+                MaskSource::Elevation => {
+                    ui.label(lang.t("layer.mask.elev_min"));
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut layer.mask.elevation_min_m, -4_000.0..=8_000.0)
+                                .suffix(" m"),
+                        )
+                        .changed();
+                    ui.label(lang.t("layer.mask.elev_max"));
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut layer.mask.elevation_max_m, -4_000.0..=8_000.0)
+                                .suffix(" m"),
+                        )
+                        .changed();
+                }
+                MaskSource::Slope => {
+                    ui.label(lang.t("layer.mask.slope_min"));
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut layer.mask.slope_min_deg, 0.0..=90.0)
+                                .suffix("°"),
+                        )
+                        .changed();
+                    ui.label(lang.t("layer.mask.slope_max"));
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut layer.mask.slope_max_deg, 0.0..=90.0)
+                                .suffix("°"),
+                        )
+                        .changed();
+                }
+                MaskSource::LandSea => {
+                    changed |= ui
+                        .checkbox(&mut layer.mask.land_only, lang.t("layer.mask.land_only"))
+                        .changed();
+                }
+            }
+        }
+        if changed {
+            editor.layers.dirty = true;
+            editor.mask_view_dirty = true;
+        }
     }
 }
 
@@ -192,7 +498,53 @@ pub fn draw_ui(
                                 ui.close();
                             }
                         });
+                        ui.menu_button(lang.t("menu.layers"), |ui| {
+                            if ui
+                                .add_enabled(
+                                    editor.layers.enabled_count() > 0
+                                        && !export_busy
+                                        && !editor.sim_requested,
+                                    egui::Button::new(lang.t("menu.run_sim")),
+                                )
+                                .on_hover_text(lang.t("sim.hint"))
+                                .clicked()
+                            {
+                                editor.sim_requested = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            for kind in LayerKind::ALL {
+                                if ui.button(lang.t(kind.label_key())).clicked() {
+                                    editor.layers.add(kind);
+                                    editor.mask_view_dirty = true;
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    editor.layers.selected_index().is_some(),
+                                    egui::Button::new(lang.t("menu.remove_layer")),
+                                )
+                                .clicked()
+                            {
+                                editor.layers.remove_selected();
+                                editor.mask_view_dirty = true;
+                                ui.close();
+                            }
+                        });
                         ui.menu_button(lang.t("menu.view"), |ui| {
+                            for mode in ViewMode::ALL {
+                                if ui
+                                    .add(egui::Button::new(lang.t(mode.label_key())).selected(editor.view_mode == mode))
+                                    .clicked()
+                                {
+                                    editor.view_mode = mode;
+                                    editor.mask_view_dirty = true;
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
                             if ui.button(lang.t("menu.palette")).clicked() {
                                 editor.show_palette_editor = true;
                                 ui.close();
@@ -262,6 +614,13 @@ pub fn draw_ui(
         .exact_size(28.0)
         .show(root, |ui| {
             ui.horizontal(|ui| {
+                ui.separator();
+                ui.label(format!(
+                    "{}: {}",
+                    lang.t("status.mode"),
+                    lang.t(editor.view_mode.label_key())
+                ));
+                ui.separator();
                 ui.label(format!(
                     "{} · {}",
                     lang.t("status.ready"),
@@ -374,6 +733,13 @@ pub fn draw_ui(
 
         ui.label(lang.t("brush.hardness"));
         ui.add(egui::Slider::new(&mut editor.brush.hardness, 0.0..=0.99));
+
+        if editor.view_mode == ViewMode::Mask {
+            ui.separator();
+            ui.heading(lang.t("mask.paint.title"));
+            ui.checkbox(&mut editor.mask_erase, lang.t("mask.erase"));
+            ui.small(lang.t("mask.paint.hint"));
+        }
     });
 
     egui::Panel::right("planet").show(root, |ui| {
@@ -382,6 +748,8 @@ pub fn draw_ui(
             .show(ui, |ui| {
         ui.add_space(4.0);
         draw_selection_panel(ui, lang, editor);
+        ui.separator();
+        draw_layers_panel(ui, lang, editor);
         ui.separator();
         ui.heading(lang.t("view.title"));
         ui.add_space(4.0);
