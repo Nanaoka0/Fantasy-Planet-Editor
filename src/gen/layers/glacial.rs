@@ -37,12 +37,13 @@ pub struct GlacialParams {
 impl Default for GlacialParams {
     fn default() -> Self {
         Self {
-            snowline_m: 2_200.0,
+            snowline_m: 1_700.0,
             intensity: 0.5,
             valley_widen: 0.5,
-            max_incision_m: 180.0,
+            // 默认上限配合更快的削脊/展谷速率，让冰蚀在高山带上清晰可见。
+            max_incision_m: 900.0,
             lat_falloff: 0.6,
-            iterations: 2,
+            iterations: 3,
             seed: 2026,
         }
     }
@@ -87,8 +88,8 @@ pub fn simulate_glacial(
     let snowline = params.snowline_m.max(0.0);
     let lat_falloff = params.lat_falloff.clamp(0.0, 1.0);
     let widen = params.valley_widen.clamp(0.0, 1.0);
-    let ridge_k = intensity * 0.35;
-    let valley_k = intensity * (0.10 + 0.25 * widen);
+    let ridge_k = intensity * 10.0;
+    let valley_k = intensity * (2.5 + 3.0 * widen);
     let max_inc = params.max_incision_m.max(0.0);
 
     // 每个 texel 已累计的下切量（六面扁平成一张表）。

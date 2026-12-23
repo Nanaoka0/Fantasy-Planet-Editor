@@ -141,8 +141,36 @@ impl RasterMask {
     ///
     /// 返回实际发生变化的 texel 数。
     pub fn paint_dab(&mut self, center: Vec3, radius_rad: f32, amount: f32) -> usize {
+        if amount == 0.0 || !amount.is_finite() {
+            return 0;
+        }
+        self.dab(center, radius_rad, |old, falloff| old + amount * falloff)
+    }
+
+    /// 把圆斑内的权重向 `target`（0..1）按 `alpha`（每帧收敛比例）混合：
+    /// 用于「蒙版权重」笔刷，连续涂抹会稳定收敛到目标权重，而不是无限累加。
+    ///
+    /// 返回实际发生变化的 texel 数。
+    pub fn blend_dab(&mut self, center: Vec3, radius_rad: f32, target: f32, alpha: f32) -> usize {
+        if !(alpha > 0.0) || !alpha.is_finite() {
+            return 0;
+        }
+        let target = target.clamp(0.0, 1.0);
+        self.dab(center, radius_rad, |old, falloff| {
+            old + (target - old) * alpha * falloff
+        })
+    }
+
+    /// `paint_dab` / `blend_dab` 的公共外壳：按球面角半径遍历受影响的局部像素，
+    /// 把 `falloff ∈ [0, 1]`（smoothstep）交给 `apply(old, falloff)` 计算新值。
+    fn dab(
+        &mut self,
+        center: Vec3,
+        radius_rad: f32,
+        mut apply: impl FnMut(f32, f32) -> f32,
+    ) -> usize {
         let c = center.normalize_or_zero();
-        if c == Vec3::ZERO || !(radius_rad > 0.0) || amount == 0.0 || !amount.is_finite() {
+        if c == Vec3::ZERO || !(radius_rad > 0.0) {
             return 0;
         }
         let radius = radius_rad.min(std::f32::consts::PI);
@@ -182,8 +210,8 @@ impl RasterMask {
                     let falloff = t * t * (3.0 - 2.0 * t);
                     let idx = y as usize * res as usize + x as usize;
                     let old = data[idx];
-                    let new = (old + amount * falloff).clamp(0.0, 1.0);
-                    if new != old {
+                    let new = apply(old, falloff).clamp(0.0, 1.0);
+                    if (new - old).abs() > 1e-6 {
                         data[idx] = new;
                         changed += 1;
                     }
@@ -251,6 +279,23 @@ mod tests {
         let b = m.sample((seam - Vec3::X * 0.02).normalize());
         assert!(a > 0.3 && b > 0.3, "接缝两侧都应有权重: {a} / {b}");
         assert!((a - b).abs() < 0.25, "接缝两侧权重不应跳变: {a} vs {b}");
+    }
+
+    #[test]
+    fn blend_dab_converges_to_target_weight() {
+        let mut m = RasterMask::new(64);
+        // 反复涂抹向目标权重 0.4 收敛，且不会超过目标值。
+        for _ in 0..12 {
+            m.blend_dab(Vec3::Z, 0.35, 0.4, 0.4);
+        }
+        let center = m.sample(Vec3::Z);
+        assert!((center - 0.4).abs() < 0.02, "应收敛到目标权重: {center}");
+        // 擦除到 0 同样收敛，不出现负值。
+        for _ in 0..12 {
+            m.blend_dab(Vec3::Z, 0.35, 0.0, 0.4);
+        }
+        assert!(m.sample(Vec3::Z) < 0.01);
+        assert!(m.faces().iter().flatten().all(|&v| (0.0..=1.0).contains(&v)));
     }
 
     #[test]

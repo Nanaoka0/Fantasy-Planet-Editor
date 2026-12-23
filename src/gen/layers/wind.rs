@@ -38,8 +38,9 @@ impl Default for WindParams {
         Self {
             direction_deg: 45.0,
             intensity: 0.5,
-            iterations: 2,
-            max_change_m: 30.0,
+            iterations: 3,
+            // 地形起伏是千米量级：默认上限要足以在全局尺度看出迎风坡/背风坡改形。
+            max_change_m: 1_000.0,
             seed: 2026,
         }
     }
@@ -83,7 +84,9 @@ pub fn simulate_wind(
         gain: 0.5,
     };
     let cap = (params.max_change_m.max(0.0) * 0.5).max(0.0);
-    let k_base = intensity * 0.35;
+    // 单格高差（米）乘以输沙系数得到本次迭代的削/积量；默认参数下
+    // 山地坡面每轮可移动几十到上百米，避免默认模拟在全局尺度上不可见。
+    let k_base = intensity * 12.0;
     let sea = sea_level_m;
 
     for _ in 0..params.iterations {

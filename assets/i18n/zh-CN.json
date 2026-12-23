@@ -218,7 +218,7 @@
   "layer.mask.softness": "边缘羽化",
   "layer.mask.painted_create": "创建手绘蒙版",
   "layer.mask.painted_clear": "清空手绘蒙版",
-  "layer.mask.painted_hint": "切到蒙版模式后，在星球上按住左键绘制 / 擦除手绘蒙版。",
+  "layer.mask.painted_hint": "在蒙版模式（或地图模式勾选「绘制蒙版」）下按住左键绘制 / 擦除；若来源不是手绘，落笔会自动切换过来。",
   "layer.mask.selection_none": "当前没有选区：请先用「创建选区」工具框选。",
   "layer.mask.elev_min": "最低海拔",
   "layer.mask.elev_max": "最高海拔",
@@ -250,7 +250,8 @@
   "map.zoom": "缩放",
   "region.too_wide": "选区经度跨度不能超过 180°",
   "mask.paint.title": "蒙版绘制",
-  "mask.erase": "擦除（降低权重）",
-  "mask.paint.hint": "蒙版模式下按住左键绘制；需要图层蒙版来源为「手绘栅格蒙版」。",
+  "mask.erase": "擦除（权重归零）",
+  "mask.weight": "蒙版权重（笔刷目标值）",
+  "mask.paint.hint": "蒙版模式下按住左键绘制，自动切到「手绘栅格蒙版」；权重向滑块值收敛。",
   "status.mode": "视图"
 }

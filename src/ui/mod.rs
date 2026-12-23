@@ -196,87 +196,7 @@ fn draw_layers_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                 .add(egui::Slider::new(&mut layer.strength, 0.0..=1.0))
                 .changed();
 
-            match &mut layer.params {
-                LayerParams::River(p) => {
-                    ui.separator();
-                    ui.label(lang.t("river.precip"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.flow.precipitation_scale, 0.1..=5.0).logarithmic(true))
-                        .changed();
-                    ui.label(lang.t("river.runoff"));
-                    changed |= ui.add(egui::Slider::new(&mut p.flow.runoff, 0.05..=1.0)).changed();
-                    ui.label(lang.t("river.discharge_exp"));
-                    changed |= ui.add(egui::Slider::new(&mut p.flow.discharge_exp, 0.5..=1.5)).changed();
-                    changed |= ui
-                        .checkbox(&mut p.flow.use_climate, lang.t("river.climate"))
-                        .changed();
-                    ui.label(lang.t("river.incision"));
-                    changed |= ui.add(egui::Slider::new(&mut p.incision_rate, 0.0..=1.0)).changed();
-                    ui.label(lang.t("river.deposition"));
-                    changed |= ui.add(egui::Slider::new(&mut p.deposition_rate, 0.0..=1.0)).changed();
-                    ui.label(lang.t("river.iterations"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.iterations, 1..=20).integer())
-                        .changed();
-                    ui.label(lang.t("river.max_incision"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.max_incision_m, 5.0..=300.0).suffix(" m"))
-                        .changed();
-                    ui.label(lang.t("river.bank"));
-                    changed |= ui.add(egui::Slider::new(&mut p.bank_ratio, 0.8..=4.0)).changed();
-                    changed |= ui
-                        .checkbox(&mut p.respect_base_level, lang.t("river.base_level"))
-                        .changed();
-                }
-                LayerParams::Wind(p) => {
-                    ui.separator();
-                    ui.label(lang.t("layer.wind.direction"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.direction_deg, 0.0..=360.0).suffix("°"))
-                        .changed();
-                    ui.label(lang.t("layer.wind.intensity"));
-                    changed |= ui.add(egui::Slider::new(&mut p.intensity, 0.0..=1.0)).changed();
-                    ui.label(lang.t("layer.wind.iterations"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.iterations, 1..=8).integer())
-                        .changed();
-                    ui.label(lang.t("layer.wind.max_change"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.max_change_m, 5.0..=120.0).suffix(" m"))
-                        .changed();
-                    ui.horizontal(|ui| {
-                        ui.label(lang.t("layer.wind.seed"));
-                        changed |= ui.add(egui::DragValue::new(&mut p.seed).speed(1.0)).changed();
-                    });
-                }
-                LayerParams::Glacial(p) => {
-                    ui.separator();
-                    ui.label(lang.t("layer.glacial.snowline"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.snowline_m, 300.0..=5_500.0).suffix(" m"))
-                        .changed();
-                    ui.label(lang.t("layer.glacial.intensity"));
-                    changed |= ui.add(egui::Slider::new(&mut p.intensity, 0.0..=1.0)).changed();
-                    ui.label(lang.t("layer.glacial.valley"));
-                    changed |= ui.add(egui::Slider::new(&mut p.valley_widen, 0.0..=1.0)).changed();
-                    ui.label(lang.t("layer.glacial.max_incision"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.max_incision_m, 10.0..=600.0).suffix(" m"))
-                        .changed();
-                    ui.label(lang.t("layer.glacial.lat_falloff"));
-                    changed |= ui.add(egui::Slider::new(&mut p.lat_falloff, 0.0..=1.0)).changed();
-                    ui.label(lang.t("layer.glacial.iterations"));
-                    changed |= ui
-                        .add(egui::Slider::new(&mut p.iterations, 1..=8).integer())
-                        .changed();
-                    ui.horizontal(|ui| {
-                        ui.label(lang.t("layer.glacial.seed"));
-                        changed |= ui.add(egui::DragValue::new(&mut p.seed).speed(1.0)).changed();
-                    });
-                }
-            }
-
-            // --- 每层独立蒙版 ---
+            // --- 每层独立蒙版（放在参数列表之前，避免被长参数区挤到面板外）---
             ui.separator();
             ui.label(lang.t("layer.mask.title"));
             ui.horizontal(|ui| {
@@ -362,6 +282,86 @@ fn draw_layers_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
                     changed |= ui
                         .checkbox(&mut layer.mask.land_only, lang.t("layer.mask.land_only"))
                         .changed();
+                }
+            }
+
+            match &mut layer.params {
+                LayerParams::River(p) => {
+                    ui.separator();
+                    ui.label(lang.t("river.precip"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.flow.precipitation_scale, 0.1..=5.0).logarithmic(true))
+                        .changed();
+                    ui.label(lang.t("river.runoff"));
+                    changed |= ui.add(egui::Slider::new(&mut p.flow.runoff, 0.05..=1.0)).changed();
+                    ui.label(lang.t("river.discharge_exp"));
+                    changed |= ui.add(egui::Slider::new(&mut p.flow.discharge_exp, 0.5..=1.5)).changed();
+                    changed |= ui
+                        .checkbox(&mut p.flow.use_climate, lang.t("river.climate"))
+                        .changed();
+                    ui.label(lang.t("river.incision"));
+                    changed |= ui.add(egui::Slider::new(&mut p.incision_rate, 0.0..=1.0)).changed();
+                    ui.label(lang.t("river.deposition"));
+                    changed |= ui.add(egui::Slider::new(&mut p.deposition_rate, 0.0..=1.0)).changed();
+                    ui.label(lang.t("river.iterations"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.iterations, 1..=20).integer())
+                        .changed();
+                    ui.label(lang.t("river.max_incision"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.max_incision_m, 5.0..=600.0).suffix(" m"))
+                        .changed();
+                    ui.label(lang.t("river.bank"));
+                    changed |= ui.add(egui::Slider::new(&mut p.bank_ratio, 0.8..=4.0)).changed();
+                    changed |= ui
+                        .checkbox(&mut p.respect_base_level, lang.t("river.base_level"))
+                        .changed();
+                }
+                LayerParams::Wind(p) => {
+                    ui.separator();
+                    ui.label(lang.t("layer.wind.direction"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.direction_deg, 0.0..=360.0).suffix("°"))
+                        .changed();
+                    ui.label(lang.t("layer.wind.intensity"));
+                    changed |= ui.add(egui::Slider::new(&mut p.intensity, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.wind.iterations"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.iterations, 1..=8).integer())
+                        .changed();
+                    ui.label(lang.t("layer.wind.max_change"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.max_change_m, 20.0..=2_000.0).suffix(" m"))
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(lang.t("layer.wind.seed"));
+                        changed |= ui.add(egui::DragValue::new(&mut p.seed).speed(1.0)).changed();
+                    });
+                }
+                LayerParams::Glacial(p) => {
+                    ui.separator();
+                    ui.label(lang.t("layer.glacial.snowline"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.snowline_m, 300.0..=5_500.0).suffix(" m"))
+                        .changed();
+                    ui.label(lang.t("layer.glacial.intensity"));
+                    changed |= ui.add(egui::Slider::new(&mut p.intensity, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.glacial.valley"));
+                    changed |= ui.add(egui::Slider::new(&mut p.valley_widen, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.glacial.max_incision"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.max_incision_m, 20.0..=1_500.0).suffix(" m"))
+                        .changed();
+                    ui.label(lang.t("layer.glacial.lat_falloff"));
+                    changed |= ui.add(egui::Slider::new(&mut p.lat_falloff, 0.0..=1.0)).changed();
+                    ui.label(lang.t("layer.glacial.iterations"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut p.iterations, 1..=8).integer())
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(lang.t("layer.glacial.seed"));
+                        changed |= ui.add(egui::DragValue::new(&mut p.seed).speed(1.0)).changed();
+                    });
                 }
             }
         }
@@ -850,7 +850,13 @@ pub fn draw_ui(
             ui.separator();
             ui.heading(lang.t("mask.paint.title"));
             ui.checkbox(&mut editor.mask_erase, lang.t("mask.erase"));
+            ui.label(lang.t("mask.weight"));
+            ui.add(egui::Slider::new(&mut editor.mask_weight, 0.05..=1.0));
             ui.small(lang.t("mask.paint.hint"));
+        }
+        if editor.view_mode == ViewMode::Map && editor.map_paint_mask {
+            ui.label(lang.t("mask.weight"));
+            ui.add(egui::Slider::new(&mut editor.mask_weight, 0.05..=1.0));
         }
 
         if editor.view_mode == ViewMode::Map {

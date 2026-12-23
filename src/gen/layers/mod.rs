@@ -72,8 +72,8 @@ impl LayerKind {
     pub fn default_strength(self) -> f32 {
         match self {
             LayerKind::River => 0.7,
-            LayerKind::Wind => 0.5,
-            LayerKind::Glacial => 0.5,
+            LayerKind::Wind => 0.6,
+            LayerKind::Glacial => 0.6,
         }
     }
 }

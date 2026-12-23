@@ -280,6 +280,7 @@ mod tests {
             "region.too_wide",
             "mask.paint.title",
             "mask.erase",
+            "mask.weight",
             "mask.paint.hint",
             "status.mode",
         ] {

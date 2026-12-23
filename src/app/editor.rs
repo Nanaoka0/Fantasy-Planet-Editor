@@ -172,6 +172,8 @@ pub struct Editor {
     pub view_mode: ViewMode,
     /// 蒙版模式下手绘时是否擦除（否则叠加绘制）。
     pub mask_erase: bool,
+    /// 手绘蒙版的目标权重（0.05..=1）：绘制时把蒙版权重向这个值收敛。
+    pub mask_weight: f32,
     /// 蒙版视图纹理需要刷新（图层/蒙版/选区/地形变化时置位）。
     pub mask_view_dirty: bool,
     // --- 地图模式（2:1 经纬平面图）---
@@ -262,6 +264,7 @@ impl Default for Editor {
             sim_notice: None,
             view_mode: ViewMode::Planet,
             mask_erase: false,
+            mask_weight: 1.0,
             mask_view_dirty: true,
             map_view: MapView::default(),
             map_viewport_px: [0.0; 4],

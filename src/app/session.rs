@@ -939,10 +939,12 @@ impl Session {
             })
             .collect();
         println!(
-            "[sim] 图层 {} 个 / 改动 {} texel / {} 个面 / 用时 {:.1} ms（模拟 {:.1} ms）[{}]，撤销栈 {} 步",
+            "[sim] 图层 {} 个 / 改动 {} texel / {} 个面 / 最大 Δ{:.0} m 平均 Δ{:.1} m / 用时 {:.1} ms（模拟 {:.1} ms）[{}]，撤销栈 {} 步",
             applied.layers.len(),
             applied.changed_texels,
             touched_faces,
+            applied.max_delta_m,
+            applied.mean_delta_m,
             ms,
             applied.sim_ms,
             detail.join(" "),
@@ -1009,7 +1011,11 @@ impl Session {
             return;
         }
         let radius_rad = editor.brush.angular_radius(editor.planet_radius_m);
-        let erase = editor.mask_erase;
+        let target = if editor.mask_erase {
+            0.0
+        } else {
+            editor.mask_weight.clamp(0.05, 1.0)
+        };
         let dt = dt.clamp(0.0, MAX_STEP_SECONDS);
         let spacing = (radius_rad * 0.25).max(1e-6);
         let mut dabs: Vec<Vec3> = match self.mask_last_dir {
@@ -1020,26 +1026,29 @@ impl Session {
             dabs.push(dir);
         }
         let n = dabs.len() as f32;
-        let amount = (3.0 * dt / n).clamp(0.01, 0.5) * if erase { -1.0 } else { 1.0 };
-        let changed = {
-            let Some(layer) = editor.layers.selected_mut() else {
-                return;
-            };
-            if layer.mask.source != MaskSource::Painted {
-                return;
-            }
-            let painted = layer
-                .mask
-                .painted
-                .get_or_insert_with(|| RasterMask::new(DEFAULT_PAINTED_RES));
-            let mut changed = 0usize;
-            for dab in &dabs {
-                changed += painted.paint_dab(*dab, radius_rad, amount);
-            }
-            changed
+        // 每帧向目标权重收敛的比例：几帧内就能稳定到目标值。
+        let alpha = (dt * 18.0 / n).clamp(0.02, 0.9);
+        let Some(layer) = editor.layers.selected_mut() else {
+            return;
         };
+        // 直接开始画：蒙版来源不是手绘时自动切过去（没有手绘蒙版就新建），
+        // 否则用户在蒙版模式/地图里涂了半天什么都改不了。
+        let mut switched = false;
+        if layer.mask.source != MaskSource::Painted {
+            layer.mask.source = MaskSource::Painted;
+            switched = true;
+            println!("[mask] 绘制自动切换当前图层蒙版来源为「手绘栅格蒙版」");
+        }
+        let painted = layer
+            .mask
+            .painted
+            .get_or_insert_with(|| RasterMask::new(DEFAULT_PAINTED_RES));
+        let mut changed = 0usize;
+        for dab in &dabs {
+            changed += painted.blend_dab(*dab, radius_rad, target, alpha);
+        }
         self.mask_last_dir = Some(dir);
-        if changed > 0 {
+        if switched || changed > 0 {
             editor.layers.mark_dirty();
             editor.mask_view_dirty = true;
             editor.map_dirty = true;
@@ -1532,6 +1541,11 @@ impl Session {
                     editor.map_paint_mask = true;
                     editor.map_show_mask = true;
                 }
+                if let Ok(raw) = std::env::var("FPE_MASK_WEIGHT") {
+                    if let Ok(w) = raw.trim().parse::<f32>() {
+                        editor.mask_weight = w.clamp(0.05, 1.0);
+                    }
+                }
             }
         }
 
@@ -1818,9 +1832,11 @@ impl Session {
         // 界面里的视角滑块在本帧生效，再把相机状态回写给状态栏/滑块显示。
         self.sync_view(editor);
 
-        // 蒙版视图纹理：蒙版模式且被标脏时重算（界面里的改动下一帧生效）。
-        if editor.view_mode == ViewMode::Mask && editor.mask_view_dirty {
+        // 蒙版视图纹理：蒙版模式且被标脏时重算（界面里的改动下一帧生效）；
+        // 消费脏标记后顺带把地图纹理也标脏。
+        if editor.view_mode == ViewMode::Mask && std::mem::take(&mut editor.mask_view_dirty) {
             self.update_mask_texture(editor);
+            editor.map_dirty = true;
         }
 
         let paint_jobs = self

@@ -42,6 +42,10 @@ pub struct AppliedLayers {
     pub rects: [DirtyRect; 6],
     /// 量化后实际发生变化的 texel 数。
     pub changed_texels: u64,
+    /// 变化 texel 中的最大高度变化（米，绝对值）。
+    pub max_delta_m: f32,
+    /// 变化 texel 的平均高度变化（米，绝对值）。
+    pub mean_delta_m: f32,
     /// 各启用图层的执行摘要（按执行顺序）。
     pub layers: Vec<LayerReport>,
     /// 最后一个执行的河流层产出的河网（没有河流层时为 `None`）。
@@ -55,6 +59,8 @@ impl Default for AppliedLayers {
         Self {
             rects: [DirtyRect::EMPTY; 6],
             changed_texels: 0,
+            max_delta_m: 0.0,
+            mean_delta_m: 0.0,
             layers: Vec::new(),
             network: None,
             sim_ms: 0.0,
@@ -189,6 +195,8 @@ pub fn apply_layers(
     // 量化并与旧值比较，求每个面真正变化的包围盒。
     let mut rects = [DirtyRect::EMPTY; 6];
     let mut changed = 0u64;
+    let mut max_delta = 0.0f32;
+    let mut sum_abs_delta = 0.0f64;
     let mut new_q: Vec<Vec<u16>> = Vec::with_capacity(6);
     for (fi, f) in faces.iter().enumerate() {
         let mut q = Vec::with_capacity(f.len());
@@ -202,6 +210,9 @@ pub fn apply_layers(
                 let v = range.to_u16(f[idx]);
                 if v != before_q[fi][idx] {
                     changed += 1;
+                    let dm = (range.to_meters(v) - range.to_meters(before_q[fi][idx])).abs();
+                    max_delta = max_delta.max(dm);
+                    sum_abs_delta += dm as f64;
                     x0 = x0.min(x);
                     y0 = y0.min(y);
                     x1 = x1.max(x + 1);
@@ -243,6 +254,12 @@ pub fn apply_layers(
     }
     out.rects = rects;
     out.changed_texels = changed;
+    out.max_delta_m = max_delta;
+    out.mean_delta_m = if changed > 0 {
+        (sum_abs_delta / changed as f64) as f32
+    } else {
+        0.0
+    };
     out
 }
 
