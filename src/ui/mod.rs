@@ -7,6 +7,7 @@ use crate::app::editor::{Editor, Tool, ViewMode};
 use crate::gen::layers::{LayerKind, LayerParams, MaskSource};
 use crate::i18n::Lang;
 use crate::planet::bake::ExportPreset;
+use crate::planet::equirect::{equirect_uv_from_dir, MapView, TAU};
 use crate::planet::mask::{RasterMask, DEFAULT_PAINTED_RES};
 use crate::planet::palette::{ColorStop, HypsometricScheme, MAX_STOPS, MIN_STOPS};
 
@@ -371,6 +372,112 @@ fn draw_layers_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
     }
 }
 
+/// 中央地图视图：在 2:1 经纬图上绘制烘焙纹理、经纬网、选区轮廓与笔刷圆环。
+///
+/// 同时把中央视口矩形（物理像素）写回 `editor.map_viewport_px`，供输入层把光标
+/// 映射成球面方向（刷地形 / 框选 / 蒙版绘制）以及右键平移、滚轮缩放。
+fn draw_map_view(
+    ui: &mut egui::Ui,
+    lang: &Lang,
+    editor: &mut Editor,
+    map_tex: Option<&egui::TextureHandle>,
+) {
+    let rect = ui.max_rect();
+    let ppp = ui.ctx().pixels_per_point().max(0.01);
+    let vp = [
+        rect.min.x * ppp,
+        rect.min.y * ppp,
+        rect.max.x * ppp,
+        rect.max.y * ppp,
+    ];
+    editor.map_viewport_px = vp;
+    editor.map_view.clamp(vp);
+    let img_px = editor.map_view.image_rect(vp);
+    let img = egui::Rect::from_min_max(
+        egui::pos2(img_px[0] / ppp, img_px[1] / ppp),
+        egui::pos2(img_px[2] / ppp, img_px[3] / ppp),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 12, 18));
+    if let Some(tex) = map_tex {
+        painter.image(
+            tex.id(),
+            img,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(img, 0.0, egui::Color32::from_rgb(18, 36, 54));
+    }
+
+    let uv_to_pt = |u: f32, v: f32| -> egui::Pos2 {
+        egui::pos2(
+            (img_px[0] + u * (img_px[2] - img_px[0])) / ppp,
+            (img_px[1] + v * (img_px[3] - img_px[1])) / ppp,
+        )
+    };
+
+    // 经纬网：每 30° 一条（经线 12 等分、纬线 6 等分）。
+    let grid_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26));
+    for k in 1..12 {
+        let u = k as f32 / 12.0;
+        painter.line_segment([uv_to_pt(u, 0.0), uv_to_pt(u, 1.0)], grid_stroke);
+    }
+    for k in 1..6 {
+        let v = k as f32 / 6.0;
+        painter.line_segment([uv_to_pt(0.0, v), uv_to_pt(1.0, v)], grid_stroke);
+    }
+    painter.rect_stroke(
+        img,
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(86, 102, 114)),
+        egui::StrokeKind::Inside,
+    );
+
+    // 选区轮廓：球面边界采样点 → 经纬坐标 → 屏幕折线（跨日期变更线处断开）。
+    if let Some(sel) = &editor.selection {
+        let accent = egui::Color32::from_rgb(255, 196, 64);
+        let stroke = egui::Stroke::new(1.8, accent);
+        let pts: Vec<(f32, f32)> = sel
+            .sample_boundary(180)
+            .into_iter()
+            .map(|d| equirect_uv_from_dir(d))
+            .collect();
+        let n = pts.len();
+        for i in 0..n {
+            let (u0, v0) = pts[i];
+            let (u1, v1) = pts[(i + 1) % n];
+            if (u1 - u0).abs() > 0.5 {
+                continue; // 跨日期变更线
+            }
+            painter.line_segment([uv_to_pt(u0, v0), uv_to_pt(u1, v1)], stroke);
+        }
+    }
+
+    // 笔刷圆环：角半径换算成图上像素半径（2:1 图横向 TAU、纵向 PI，半径一致）。
+    if let Some([u, v]) = editor.map_hover_uv {
+        let c = uv_to_pt(u, v);
+        let radius_rad = editor.brush.angular_radius(editor.planet_radius_m);
+        let r_px = radius_rad * img.width() / TAU;
+        let color = if editor.paints_mask() {
+            egui::Color32::from_rgb(255, 170, 90)
+        } else {
+            egui::Color32::from_rgb(255, 236, 190)
+        };
+        painter.circle_stroke(c, r_px.max(2.0), egui::Stroke::new(1.4, color));
+        painter.circle_filled(c, 1.6, color);
+    }
+
+    // 底部提示：平移 / 缩放操作。
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.bottom() - 8.0),
+        egui::Align2::LEFT_BOTTOM,
+        lang.t("map.hint"),
+        egui::FontId::proportional(12.0),
+        egui::Color32::from_rgba_unmultiplied(200, 214, 224, 180),
+    );
+}
+
 /// 右侧上下文面板：通用选区（任意工具下都显示选区状态与入口）。
 fn draw_selection_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
     ui.heading(lang.t("selection.title"));
@@ -398,6 +505,8 @@ fn draw_selection_panel(ui: &mut egui::Ui, lang: &Lang, editor: &mut Editor) {
         {
             editor.selection = None;
             editor.region_notice = None;
+            editor.mask_view_dirty = true;
+            editor.map_dirty = true;
         }
         if ui.button(lang.t("region.open")).clicked() {
             editor.show_region_dialog = true;
@@ -420,6 +529,7 @@ pub fn draw_ui(
     lang: &Lang,
     editor: &mut Editor,
     minimap: Option<&egui::TextureHandle>,
+    map_tex: Option<&egui::TextureHandle>,
 ) {
     // 导出过程中禁用一切会写高度场的按钮（后台线程正持有只读快照）。
     let export_busy = editor.export_running || editor.export_requested;
@@ -480,6 +590,8 @@ pub fn draw_ui(
                             {
                                 editor.selection = None;
                                 editor.region_notice = None;
+                                editor.mask_view_dirty = true;
+                                editor.map_dirty = true;
                                 ui.close();
                             }
                         });
@@ -740,6 +852,34 @@ pub fn draw_ui(
             ui.checkbox(&mut editor.mask_erase, lang.t("mask.erase"));
             ui.small(lang.t("mask.paint.hint"));
         }
+
+        if editor.view_mode == ViewMode::Map {
+            ui.separator();
+            ui.heading(lang.t("map.title"));
+            if ui
+                .checkbox(&mut editor.map_show_mask, lang.t("map.show_mask"))
+                .changed()
+            {
+                editor.map_dirty = true;
+            }
+            if ui
+                .checkbox(&mut editor.map_paint_mask, lang.t("map.paint_mask"))
+                .changed()
+                && editor.map_paint_mask
+            {
+                // 开始画蒙版时自动打开叠加显示，否则画了看不见。
+                editor.map_show_mask = true;
+                editor.map_dirty = true;
+            }
+            if editor.map_paint_mask {
+                ui.checkbox(&mut editor.mask_erase, lang.t("mask.erase"));
+            }
+            ui.label(format!("{}: {:.1}×", lang.t("map.zoom"), editor.map_view.zoom));
+            if ui.button(lang.t("map.reset")).clicked() {
+                editor.map_view = MapView::default();
+                editor.map_view.clamp(editor.map_viewport_px);
+            }
+        }
     });
 
     egui::Panel::right("planet").show(root, |ui| {
@@ -878,6 +1018,15 @@ pub fn draw_ui(
         }
             });
     });
+
+    // 地图模式：中央区域换成 2:1 经纬平面图（由 egui 绘制，支持平移/缩放与直接编辑）。
+    if editor.view_mode == ViewMode::Map {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(8, 12, 18)))
+            .show(root, |ui| {
+                draw_map_view(ui, lang, editor, map_tex);
+            });
+    }
 
     // 生成选项窗口：调整参数不触发任何重新生成，只有「确认生成」才置位。
     let mut show_options = editor.show_generation_options;
@@ -1420,8 +1569,11 @@ pub fn draw_ui(
         });
     editor.show_palette_editor = show_palette;
 
-    // 视口右上角的小地图（2:1 彩色经纬缩略图）。
+    // 视口右上角的小地图（2:1 彩色经纬缩略图）；地图模式下中央已经是全图，不再重复显示。
     if let Some(tex) = minimap {
+        if editor.view_mode == ViewMode::Map {
+            // skip
+        } else {
         let viewport = root.available_rect_before_wrap();
         let map_w = 280.0f32;
         let map_h = map_w * 0.5;
@@ -1443,6 +1595,7 @@ pub fn draw_ui(
                         )));
                     });
             });
+        }
     }
 }
 

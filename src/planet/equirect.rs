@@ -91,6 +91,132 @@ pub fn equirect_uv_from_dir(dir: Vec3) -> (f32, f32) {
     (u, v)
 }
 
+/// 地图模式的视口状态：2:1 经纬图在中央区域里的缩放与平移。
+///
+/// 纯几何（视口矩形以同一单位给出，通常是物理像素）：`zoom = 1` 时整张图
+/// 完整放进视口（等比适配），`center_u/center_v` 是视口中心对准的图面位置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapView {
+    /// 缩放倍数：`1` = 完整显示，`> 1` 放大。
+    pub zoom: f32,
+    /// 视口中心对应的经度参数 `u ∈ [0, 1]`。
+    pub center_u: f32,
+    /// 视口中心对应的纬度参数 `v ∈ [0, 1]`（0 = 北极）。
+    pub center_v: f32,
+}
+
+impl Default for MapView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            center_u: 0.5,
+            center_v: 0.5,
+        }
+    }
+}
+
+impl MapView {
+    pub const MIN_ZOOM: f32 = 1.0;
+    pub const MAX_ZOOM: f32 = 24.0;
+
+    /// 整张图在视口里适配后的基准尺寸（宽、高），2:1。
+    pub fn fit_size(viewport: [f32; 4]) -> (f32, f32) {
+        let vw = (viewport[2] - viewport[0]).max(1.0);
+        let vh = (viewport[3] - viewport[1]).max(1.0);
+        let fit_w = vw.min(vh * 2.0);
+        (fit_w, fit_w * 0.5)
+    }
+
+    /// 按视口尺寸夹紧缩放与中心：放大后图面不能露出视口外的空白。
+    pub fn clamp(&mut self, viewport: [f32; 4]) {
+        let vw = (viewport[2] - viewport[0]).max(1.0);
+        let vh = (viewport[3] - viewport[1]).max(1.0);
+        self.zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            1.0
+        };
+        let (fit_w, fit_h) = Self::fit_size(viewport);
+        let w = fit_w * self.zoom;
+        let h = fit_h * self.zoom;
+        let half_u = (vw / (2.0 * w)).min(0.5);
+        let half_v = (vh / (2.0 * h)).min(0.5);
+        self.center_u = self.center_u.clamp(half_u, 1.0 - half_u);
+        self.center_v = self.center_v.clamp(half_v, 1.0 - half_v);
+        if !self.center_u.is_finite() {
+            self.center_u = 0.5;
+        }
+        if !self.center_v.is_finite() {
+            self.center_v = 0.5;
+        }
+    }
+
+    /// 图面在视口里的屏幕矩形 `[x0, y0, x1, y1]`（与视口同单位）。
+    pub fn image_rect(&self, viewport: [f32; 4]) -> [f32; 4] {
+        let (fit_w, fit_h) = Self::fit_size(viewport);
+        let zoom = self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        let w = fit_w * zoom;
+        let h = fit_h * zoom;
+        let cx = 0.5 * (viewport[0] + viewport[2]);
+        let cy = 0.5 * (viewport[1] + viewport[3]);
+        let x0 = cx - self.center_u * w;
+        let y0 = cy - self.center_v * h;
+        [x0, y0, x0 + w, y0 + h]
+    }
+
+    /// 屏幕坐标 -> 经纬图参数 `(u, v)`；允许落在图外（返回值可超出 `[0,1]`）。
+    pub fn uv_from_px(&self, viewport: [f32; 4], x: f32, y: f32) -> [f32; 2] {
+        let r = self.image_rect(viewport);
+        let w = (r[2] - r[0]).max(1e-6);
+        let h = (r[3] - r[1]).max(1e-6);
+        [(x - r[0]) / w, (y - r[1]) / h]
+    }
+
+    /// 经纬图参数 `(u, v)` -> 屏幕坐标。
+    pub fn px_from_uv(&self, viewport: [f32; 4], u: f32, v: f32) -> [f32; 2] {
+        let r = self.image_rect(viewport);
+        [r[0] + u * (r[2] - r[0]), r[1] + v * (r[3] - r[1])]
+    }
+
+    /// 屏幕坐标 -> 球面方向；落在图面之外返回 `None`。
+    pub fn dir_from_px(&self, viewport: [f32; 4], x: f32, y: f32) -> Option<Vec3> {
+        let [u, v] = self.uv_from_px(viewport, x, y);
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        Some(dir_from_equirect(u, v))
+    }
+
+    /// 拖动平移：内容跟随鼠标移动 `(dx, dy)`（与视口同单位）。
+    pub fn pan_px(&mut self, viewport: [f32; 4], dx: f32, dy: f32) {
+        let r = self.image_rect(viewport);
+        let w = (r[2] - r[0]).max(1.0);
+        let h = (r[3] - r[1]).max(1.0);
+        self.center_u -= dx / w;
+        self.center_v -= dy / h;
+        self.clamp(viewport);
+    }
+
+    /// 以屏幕点 `(px, py)` 为焦点缩放：缩放前后该点下的图面位置不变。
+    pub fn zoom_at(&mut self, viewport: [f32; 4], factor: f32, px: f32, py: f32) {
+        if !(factor > 0.0) || !factor.is_finite() {
+            return;
+        }
+        let [u, v] = self.uv_from_px(viewport, px, py);
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        self.zoom = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        let (fit_w, fit_h) = Self::fit_size(viewport);
+        let w = fit_w * self.zoom;
+        let h = fit_h * self.zoom;
+        let cx = 0.5 * (viewport[0] + viewport[2]);
+        let cy = 0.5 * (viewport[1] + viewport[3]);
+        self.center_u = u + (cx - px) / w.max(1.0);
+        self.center_v = v + (cy - py) / h.max(1.0);
+        self.clamp(viewport);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +320,52 @@ mod tests {
         for face in Face::ALL {
             assert!(seen[face as usize], "{face:?} 一次都没被采到");
         }
+    }
+
+    #[test]
+    fn map_view_fits_pans_and_zooms_around_cursor() {
+        // 视口 800×600：2:1 图适配为 800×400，垂直居中
+        let vp = [100.0, 50.0, 900.0, 650.0];
+        let mut v = MapView::default();
+        v.clamp(vp);
+        let r = v.image_rect(vp);
+        assert!((r[0] - 100.0).abs() < 1e-4 && (r[2] - 900.0).abs() < 1e-4);
+        assert!((r[1] - 150.0).abs() < 1e-4 && (r[3] - 550.0).abs() < 1e-4);
+
+        // 图中心 = (0.5, 0.5)
+        let [x, y] = v.px_from_uv(vp, 0.5, 0.5);
+        assert!((x - 500.0).abs() < 1e-3 && (y - 350.0).abs() < 1e-3);
+        let d = v.dir_from_px(vp, x, y).unwrap();
+        assert!((d - Vec3::X).length() < 1e-5, "0° 经线赤道应落在 +X: {d:?}");
+        assert!(v.dir_from_px(vp, 50.0, 50.0).is_none(), "视口边缘在图外应为 None");
+
+        // 光标处缩放：该点下的 (u,v) 不变
+        let (px, py) = (620.0, 300.0);
+        let uv_before = v.uv_from_px(vp, px, py);
+        v.zoom_at(vp, 2.0, px, py);
+        let uv_after = v.uv_from_px(vp, px, py);
+        assert!((uv_before[0] - uv_after[0]).abs() < 1e-4);
+        assert!((uv_before[1] - uv_after[1]).abs() < 1e-4);
+        assert!((v.zoom - 2.0).abs() < 1e-5);
+
+        // 放大后平移跟随鼠标，且不露出图外空白
+        let before = v.uv_from_px(vp, 400.0, 300.0);
+        v.pan_px(vp, 40.0, 20.0);
+        let after = v.uv_from_px(vp, 400.0, 300.0);
+        assert!(after[0] < before[0], "向右拖应看到更靠西的内容");
+        assert!(after[1] < before[1], "向下拖应看到更靠北的内容");
+        for _ in 0..50 {
+            v.pan_px(vp, 500.0, 500.0);
+        }
+        let r = v.image_rect(vp);
+        assert!(r[0] <= vp[0] + 1e-3 && r[1] <= vp[1] + 1e-3);
+        assert!(r[2] >= vp[2] - 1e-3 && r[3] >= vp[3] - 1e-3);
+        assert!((v.center_u - 0.25).abs() < 1e-4 && (v.center_v - 0.375).abs() < 1e-4);
+
+        // 缩回 1 倍自动回中
+        v.zoom_at(vp, 0.01, px, py);
+        v.clamp(vp);
+        assert!((v.zoom - 1.0).abs() < 1e-5);
+        assert!((v.center_u - 0.5).abs() < 1e-5 && (v.center_v - 0.5).abs() < 1e-5);
     }
 }

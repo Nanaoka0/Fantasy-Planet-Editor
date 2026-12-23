@@ -189,6 +189,77 @@ impl RegionMask {
         })
     }
 
+    /// 由经纬矩形（`u` 向东 `[0,1]`，`v` 向南 `[0,1]`，0 = 北极）构造选区（地图模式框选用）。
+    ///
+    /// 与 [`Self::from_screen_rect`] 同样用「半空间交集」表示：经度边界是过两极的大圆
+    /// 平面，纬度边界是 `dir.y = sin(lat)` 的水平面。经度跨度超过 180° 时单组半空间
+    /// 无法表示（返回 `None`）。
+    pub fn from_equirect_rect(u0: f32, v0: f32, u1: f32, v1: f32) -> Option<Self> {
+        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
+            return None;
+        }
+        let ua = u0.min(u1).clamp(0.0, 1.0);
+        let ub = u0.max(u1).clamp(0.0, 1.0);
+        let va = v0.min(v1).clamp(0.0, 1.0);
+        let vb = v0.max(v1).clamp(0.0, 1.0);
+        // 半空间表示要求经度跨度 ≤ 180°；更宽的矩形返回 None。
+        if ub - ua > 0.5 + 1e-5 {
+            return None;
+        }
+        if !(ub - ua > 1e-4) || !(vb - va > 1e-4) {
+            return None;
+        }
+        let v0 = va;
+        let v1 = vb;
+        let lon0 = (ua - 0.5) * TAU;
+        let lon1 = (ub - 0.5) * TAU;
+        let lat_top = (0.5 - v0) * std::f32::consts::PI;
+        let lat_bot = (0.5 - v1) * std::f32::consts::PI;
+        let n_lon0 = Vec3::new(-lon0.sin(), 0.0, -lon0.cos());
+        let n_lon1 = Vec3::new(lon1.sin(), 0.0, lon1.cos());
+        let mut planes = [(Vec3::ZERO, -2.0f32); PLANE_COUNT];
+        planes[0] = (n_lon0, 0.0);
+        planes[1] = (n_lon1, 0.0);
+        planes[2] = (-Vec3::Y, -lat_top.sin());
+        planes[3] = (Vec3::Y, lat_bot.sin());
+
+        let mid_u = 0.5 * (ua + ub);
+        let mid_v = 0.5 * (v0 + v1);
+        let center = crate::planet::equirect::dir_from_equirect(mid_u, mid_v);
+        if center == Vec3::ZERO {
+            return None;
+        }
+        // 外接球冠：在矩形内取网格方向 + 四角，求离中心的最大角距。
+        let mut angular_radius = 0.0f32;
+        const GU: usize = 16;
+        const GV: usize = 8;
+        for iy in 0..=GV {
+            for ix in 0..=GU {
+                let u = ua + (ub - ua) * (ix as f32 / GU as f32);
+                let v = v0 + (v1 - v0) * (iy as f32 / GV as f32);
+                let d = crate::planet::equirect::dir_from_equirect(u, v);
+                let ang = d.dot(center).clamp(-1.0, 1.0).acos();
+                angular_radius = angular_radius.max(ang);
+            }
+        }
+        angular_radius = (angular_radius * 1.03 + 0.004).min(std::f32::consts::PI);
+        let center_lat = (0.5 - mid_v) * std::f32::consts::PI;
+        let half_x = (0.5 * (lon1 - lon0) * center_lat.cos()).abs().max(1e-5);
+        let half_y = (0.5 * (lat_top - lat_bot)).abs().max(1e-5);
+        Some(Self {
+            planes,
+            center,
+            angular_radius,
+            half_extents: [half_x, half_y],
+            ndc_rect: [
+                ua * 2.0 - 1.0,
+                1.0 - 2.0 * v0,
+                ub * 2.0 - 1.0,
+                1.0 - 2.0 * v1,
+            ],
+        })
+    }
+
     /// 选区中心方向（单位向量）。
     #[inline]
     pub fn center(&self) -> Vec3 {
@@ -619,6 +690,50 @@ mod tests {
             prev = dist;
         }
         assert!(m.edge_distance((target * 1.2f32.cos() + right * 1.2f32.sin()).normalize()) < 0.0);
+    }
+
+    /// 地图模式框选：由经纬矩形构造的选区应与经纬边界一致。
+    #[test]
+    fn equirect_rect_matches_lon_lat_bounds() {
+        use crate::planet::equirect::{dir_from_equirect, equirect_uv_from_dir};
+        let (u0, v0, u1, v1) = (0.40, 0.30, 0.62, 0.55);
+        let m = RegionMask::from_equirect_rect(u0, v0, u1, v1).expect("应能构造选区");
+        for iy in 0..40 {
+            for ix in 0..40 {
+                let u = ix as f32 / 39.0;
+                let v = iy as f32 / 39.0;
+                let d = dir_from_equirect(u, v);
+                let inside_rect = u >= u0 && u <= u1 && v >= v0 && v <= v1;
+                if inside_rect {
+                    assert!(m.contains(d), "矩形内 ({u:.2},{v:.2}) 应被选中");
+                } else {
+                    // 边界有 5e-4 rad 容差，只检查明显在外面的点
+                    let du = (u0 - u).max(u - u1).max(0.0);
+                    let dv = (v0 - v).max(v - v1).max(0.0);
+                    if du.max(dv) > 0.03 {
+                        assert!(!m.contains(d), "矩形外 ({u:.2},{v:.2}) 不应被选中");
+                    }
+                }
+            }
+        }
+        let (cu, cv) = equirect_uv_from_dir(m.center());
+        assert!((cu - 0.5 * (u0 + u1)).abs() < 0.01);
+        assert!((cv - 0.5 * (v0 + v1)).abs() < 0.01);
+        assert!(m.edge_distance(m.center()) > 0.02);
+        // 边界采样点都在选区边界附近
+        for d in m.sample_boundary(96) {
+            assert!(m.contains(d));
+            assert!(m.edge_distance(d).abs() < 0.02);
+        }
+        // 超过 180° 经度跨度无法用半空间表示
+        assert!(RegionMask::from_equirect_rect(0.0, 0.2, 0.9, 0.8).is_none());
+        assert!(RegionMask::from_equirect_rect(0.2, 0.2, 0.20001, 0.8).is_none());
+        // 跨越赤道与 0° 经线的选区
+        let m = RegionMask::from_equirect_rect(0.4, 0.4, 0.6, 0.6).unwrap();
+        assert!(m.contains(Vec3::X), "0° 经线赤道应在选区内");
+        assert!(!m.contains(-Vec3::X));
+        assert!(!m.contains(Vec3::Y));
+        assert!(!m.contains(-Vec3::Y));
     }
 
     #[test]

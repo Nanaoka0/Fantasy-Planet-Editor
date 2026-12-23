@@ -15,7 +15,7 @@ use crate::edit::river::apply_rivers;
 use crate::edit::undo::StrokeRecorder;
 use crate::export::{self, ExportOptions, ExportReport};
 use crate::gen::hydrology::RiverNetwork;
-use crate::gen::layers::{weight_grid, MaskSource};
+use crate::gen::layers::{sample_weight_grid, weight_grid, MaskSource};
 use crate::gen::pipeline;
 use crate::i18n::Lang;
 use crate::planet::cube::{dir_from_texel, Face};
@@ -103,6 +103,10 @@ pub struct Session {
     heights: Arc<HeightField>,
     /// 右上角小地图纹理（2:1 彩色经纬缩略图，每次生成后刷新）。
     minimap: Option<egui::TextureHandle>,
+    /// 地图模式的 2:1 经纬图纹理（CPU 烘焙，带分层设色与可选蒙版叠加）。
+    map_tex: Option<egui::TextureHandle>,
+    /// 上次烘焙地图纹理的时刻（刷地形时限频重烘）。
+    map_last_bake: Option<Instant>,
     /// 当前地形的河网矢量（§4.6：独立于高度图保存，导出时烧进彩色贴图）。
     rivers: RiverNetwork,
     /// 正在运行的导出任务；`None` 表示没有导出。
@@ -212,6 +216,8 @@ impl Session {
                 HeightRange::DEFAULT,
             )),
             minimap: None,
+            map_tex: None,
+            map_last_bake: None,
             rivers: RiverNetwork::default(),
             export_rx: None,
             painting: false,
@@ -372,6 +378,132 @@ impl Session {
                 ));
             }
         }
+    }
+
+    /// 烘焙地图模式的 2:1 经纬纹理：分层设色 +（可选）当前选中图层的蒙版权重叠加。
+    fn update_map_texture(&mut self, editor: &Editor, width: u32) {
+        let started = Instant::now();
+        let width = width.max(64);
+        let mut rgba = crate::planet::bake::preview_rgba(
+            &self.heights,
+            width,
+            editor.sea_level_m,
+            editor.planet_radius_m,
+            &editor.palette,
+        );
+        let mut overlay_ms = 0.0f32;
+        if editor.map_show_mask {
+            if let Some(layer) = editor.layers.selected() {
+                let ostarted = Instant::now();
+                // 蒙版权重在 256²/面 的粗网格上求，再按方向双线性采样到地图像素。
+                const W_RES: u32 = 256;
+                let wr = W_RES as usize;
+                let faces: Vec<Vec<f32>> = Face::ALL
+                    .iter()
+                    .map(|&face| {
+                        let mut data = vec![0.0f32; wr * wr];
+                        for y in 0..W_RES {
+                            for x in 0..W_RES {
+                                let d = dir_from_texel(face, x as i32, y as i32, W_RES);
+                                data[y as usize * wr + x as usize] = self.heights.height_m(d);
+                            }
+                        }
+                        data
+                    })
+                    .collect();
+                let weights = weight_grid(
+                    layer,
+                    &faces,
+                    W_RES,
+                    editor.planet_radius_m,
+                    editor.sea_level_m,
+                    editor.selection.as_ref(),
+                );
+                let grid = crate::planet::equirect::EquirectGrid::from_width(width);
+                let w = width as usize;
+                let h = (width / 2) as usize;
+                use rayon::prelude::*;
+                rgba.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                    for x in 0..w {
+                        let dir = grid.dir_at(x as u32, y as u32);
+                        let wt = sample_weight_grid(&weights, W_RES, dir);
+                        if wt > 0.004 {
+                            let a = (wt * 0.55).clamp(0.0, 0.75);
+                            let p = &mut row[x * 4..x * 4 + 4];
+                            // 橙色热力叠加：与蒙版模式同一套视觉语言。
+                            let tint = [255.0, 190.0, 90.0];
+                            p[0] = (p[0] as f32 * (1.0 - a) + tint[0] * a).min(255.0) as u8;
+                            p[1] = (p[1] as f32 * (1.0 - a) + tint[1] * a).min(255.0) as u8;
+                            p[2] = (p[2] as f32 * (1.0 - a) + tint[2] * a).min(255.0) as u8;
+                        }
+                    }
+                });
+                let _ = h;
+                overlay_ms = ostarted.elapsed().as_secs_f32() * 1000.0;
+            }
+        }
+        let h = (width / 2) as usize;
+        let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, h], &rgba);
+        match &mut self.map_tex {
+            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.map_tex = Some(self.egui_ctx.load_texture(
+                    "map_view",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+        println!(
+            "[map] 烘焙 {}×{} 经纬图 / 用时 {:.1} ms（蒙版叠加 {:.1} ms）",
+            width,
+            width / 2,
+            started.elapsed().as_secs_f32() * 1000.0,
+            overlay_ms,
+        );
+    }
+
+    /// 地图模式：把光标位置换算成球面方向与海拔（与星球模式的射线拾取对应）。
+    fn map_hover(&self, editor: &Editor) -> Option<SurfaceHit> {
+        let (x, y) = self.cursor_px?;
+        let vp = editor.map_viewport_px;
+        if !(vp[2] > vp[0] && vp[3] > vp[1]) {
+            return None;
+        }
+        let dir = editor.map_view.dir_from_px(vp, x, y)?;
+        let h = self.heights.height_m(dir);
+        let point = dir * (editor.planet_radius_m + h);
+        Some(SurfaceHit {
+            dir,
+            point,
+            height_m: h,
+            t: 0.0,
+        })
+    }
+
+    /// 地图模式：右键/中键拖动平移地图。
+    pub fn pan_map(&mut self, editor: &mut Editor, dx: f32, dy: f32) {
+        let vp = editor.map_viewport_px;
+        if !(vp[2] > vp[0] && vp[3] > vp[1]) {
+            return;
+        }
+        editor.map_view.pan_px(vp, dx, dy);
+        self.egui_ctx.request_repaint();
+    }
+
+    /// 地图模式：滚轮以光标为焦点缩放地图（`delta` 与相机缩放同一量纲）。
+    pub fn zoom_map(&mut self, editor: &mut Editor, delta: f32) {
+        let vp = editor.map_viewport_px;
+        if !(vp[2] > vp[0] && vp[3] > vp[1]) {
+            return;
+        }
+        let factor = (delta * 0.6).exp();
+        let (px, py) = self.cursor_px.unwrap_or((
+            0.5 * (vp[0] + vp[2]),
+            0.5 * (vp[1] + vp[3]),
+        ));
+        editor.map_view.zoom_at(vp, factor, px, py);
+        self.egui_ctx.request_repaint();
     }
 
     /// 把高度纹理读回 CPU（六个面，米）。
@@ -539,14 +671,30 @@ impl Session {
             editor.region_notice = Some((false, lang.t("region.too_small").to_string()));
             return;
         }
-        let w = self.config.width.max(1) as f32;
-        let h = self.config.height.max(1) as f32;
-        let x0 = 2.0 * min_x / w - 1.0;
-        let x1 = 2.0 * max_x / w - 1.0;
-        // NDC 的 y 向上：屏幕上方对应 y1，下方对应 y0。
-        let y0 = 1.0 - 2.0 * max_y / h;
-        let y1 = 1.0 - 2.0 * min_y / h;
-        match RegionMask::from_screen_rect(self.region_camera_view(), [x0, y0, x1, y1]) {
+        let mask = if editor.view_mode == ViewMode::Map {
+            let vp = editor.map_viewport_px;
+            let a = editor.map_view.uv_from_px(vp, min_x, min_y);
+            let b = editor.map_view.uv_from_px(vp, max_x, max_y);
+            let u0 = a[0].clamp(0.0, 1.0);
+            let v0 = a[1].clamp(0.0, 1.0);
+            let u1 = b[0].clamp(0.0, 1.0);
+            let v1 = b[1].clamp(0.0, 1.0);
+            if u1 - u0 > 0.5 {
+                editor.region_notice = Some((false, lang.t("region.too_wide").to_string()));
+                return;
+            }
+            RegionMask::from_equirect_rect(u0, v0, u1, v1)
+        } else {
+            let w = self.config.width.max(1) as f32;
+            let h = self.config.height.max(1) as f32;
+            let x0 = 2.0 * min_x / w - 1.0;
+            let x1 = 2.0 * max_x / w - 1.0;
+            // NDC 的 y 向上：屏幕上方对应 y1，下方对应 y0。
+            let y0 = 1.0 - 2.0 * max_y / h;
+            let y1 = 1.0 - 2.0 * min_y / h;
+            RegionMask::from_screen_rect(self.region_camera_view(), [x0, y0, x1, y1])
+        };
+        match mask {
             Some(mask) => {
                 editor.selection = Some(mask);
                 editor.region_notice = None;
@@ -894,6 +1042,7 @@ impl Session {
         if changed > 0 {
             editor.layers.mark_dirty();
             editor.mask_view_dirty = true;
+            editor.map_dirty = true;
         }
     }
 
@@ -999,6 +1148,7 @@ impl Session {
         }));
         if dirty.iter().any(|r| !r.is_empty()) {
             editor.mask_view_dirty = true;
+            editor.map_dirty = true;
         }
     }
 
@@ -1366,10 +1516,21 @@ impl Session {
                         }
                     }
                     editor.mask_view_dirty = true;
+                    editor.map_dirty = true;
                 }
                 if let Some(mode) = demo_view_mode() {
                     editor.view_mode = mode;
                     editor.mask_view_dirty = true;
+                    editor.map_dirty = true;
+                }
+                if let Some((zoom, cu, cv)) = demo_map_view() {
+                    editor.map_view.zoom = zoom;
+                    editor.map_view.center_u = cu;
+                    editor.map_view.center_v = cv;
+                }
+                if std::env::var_os("FPE_MAP_PAINT").is_some() {
+                    editor.map_paint_mask = true;
+                    editor.map_show_mask = true;
                 }
             }
         }
@@ -1436,8 +1597,13 @@ impl Session {
         {
             use std::sync::atomic::{AtomicBool, Ordering};
             static APPLIED: AtomicBool = AtomicBool::new(false);
-            if !APPLIED.swap(true, Ordering::Relaxed) {
+            if !APPLIED.load(Ordering::Relaxed) {
+                // 地图模式要等界面把中央视口矩形写回来，才能把像素换算成经纬。
+                let ready = editor.view_mode != ViewMode::Map
+                    || editor.map_viewport_px[2] > editor.map_viewport_px[0];
+                if ready {
                 if let Some((x0, y0, x1, y1)) = demo_region_rect() {
+                    APPLIED.store(true, Ordering::Relaxed);
                     editor.tool = crate::edit::Tool::Select;
                     if let Some(preset) = demo_region_preset() {
                         preset.apply_to(&mut editor.region_params);
@@ -1451,6 +1617,7 @@ impl Session {
                     });
                     self.end_region_drag(editor, lang);
                     editor.region_requested = true;
+                }
                 }
             }
             static UNDO_DONE: AtomicBool = AtomicBool::new(false);
@@ -1503,15 +1670,27 @@ impl Session {
             self.cursor_px = Some(px);
         }
 
-        // 拾取：把鼠标映射成射线打到位移表面上。
+        // 拾取：星球模式把鼠标映射成射线打到位移表面上；地图模式直接按经纬图换算。
         // 命中后按当前笔刷重建贴地圆环；没命中就隐藏光标。
-        let hover = self.pick_at(editor);
+        let hover = if editor.view_mode == ViewMode::Map {
+            self.map_hover(editor)
+        } else {
+            self.pick_at(editor)
+        };
         self.hover = hover;
+        editor.map_hover_uv = if editor.view_mode == ViewMode::Map {
+            hover.map(|h| {
+                let (u, v) = crate::planet::equirect::equirect_uv_from_dir(h.dir);
+                [u, v]
+            })
+        } else {
+            None
+        };
 
         // 笔刷：按住左键 → 改 CPU 高度场 → 脏矩形增量上传 GPU。
         // 放在光标更新之前，圆环这一帧就能贴到刚刷出来的地形上。
-        // 蒙版模式下左键改为绘制当前图层的手绘蒙版，不改高度场。
-        if editor.view_mode == ViewMode::Mask {
+        // 蒙版模式 / 地图模式开启「绘制蒙版」时左键改为绘制手绘蒙版，不改高度场。
+        if editor.paints_mask() {
             self.apply_mask_brush(editor, hover, dt);
         } else {
             self.apply_brush(editor, hover, dt);
@@ -1553,10 +1732,26 @@ impl Session {
 
         let raw_input = self.egui_state.take_egui_input(&self.window);
 
+        // 地图模式：界面绘制之前把 2:1 纹理烘好。刷地形时限频重烘（1024 宽），
+        // 松手后再烘一次全尺寸（2048 宽），交互不卡顿。
+        if editor.view_mode == ViewMode::Map && editor.map_dirty {
+            let allow = !self.painting
+                || self
+                    .map_last_bake
+                    .map_or(true, |t| now.duration_since(t).as_secs_f32() >= 0.2);
+            if allow {
+                let width = if self.painting { 1024 } else { 2048 };
+                self.update_map_texture(editor, width);
+                editor.map_dirty = false;
+                self.map_last_bake = Some(Instant::now());
+            }
+        }
+
         let minimap = self.minimap.as_ref();
+        let map_tex = self.map_tex.as_ref();
         let mut full_output = self
             .egui_ctx
-            .run_ui(raw_input, |root| ui::draw_ui(root, lang, editor, minimap));
+            .run_ui(raw_input, |root| ui::draw_ui(root, lang, editor, minimap, map_tex));
 
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
@@ -1590,6 +1785,10 @@ impl Session {
                 );
             }
             if let Some(mask) = &editor.selection {
+                // 地图模式的选区轮廓按经纬映射画在界面里（CentralPanel），这里只管星球模式。
+                if editor.view_mode == ViewMode::Map {
+                    // 跳过
+                } else {
                 let aspect = screen_w / screen_h;
                 let vp = self.camera.view_proj(aspect);
                 let r = self.camera.planet_radius.max(1e-3);
@@ -1612,14 +1811,15 @@ impl Session {
                         prev = Some(p);
                     }
                 }
+                }
             }
         }
 
         // 界面里的视角滑块在本帧生效，再把相机状态回写给状态栏/滑块显示。
         self.sync_view(editor);
 
-        // 蒙版视图纹理：只在蒙版模式且被标脏时重算（UI 在本帧里改图层/蒙版也会置位）。
-        if editor.view_mode == ViewMode::Mask && std::mem::take(&mut editor.mask_view_dirty) {
+        // 蒙版视图纹理：蒙版模式且被标脏时重算（界面里的改动下一帧生效）。
+        if editor.view_mode == ViewMode::Mask && editor.mask_view_dirty {
             self.update_mask_texture(editor);
         }
 
@@ -1655,6 +1855,7 @@ impl Session {
 
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         let mask_mode = editor.view_mode == ViewMode::Mask;
+        let map_mode = editor.view_mode == ViewMode::Map;
         self.planet.prepare(
             &self.queue,
             &self.camera,
@@ -1701,9 +1902,12 @@ impl Session {
                 multiview_mask: None,
             });
             let mut pass = pass.forget_lifetime();
-            self.planet.draw(&mut pass, !mask_mode);
-            // 光标画在水面之后：海里也能看见；深度测试会被山挡住
-            self.cursor.draw(&mut pass);
+            // 地图模式：中央区域由 egui 画 2:1 经纬图，这里只清屏。
+            if !map_mode {
+                self.planet.draw(&mut pass, !mask_mode);
+                // 光标画在水面之后：海里也能看见；深度测试会被山挡住
+                self.cursor.draw(&mut pass);
+            }
         }
 
         {
@@ -1737,6 +1941,12 @@ impl Session {
         }
         // egui 0.38 要求显式消费完增量，否则 TexturesDelta 的 Drop 会 panic
         full_output.textures_delta.clear();
+
+        // 任何「视图需要刷新」的改动（高度/调色板/图层/蒙版/选区）都顺带标脏地图纹理；
+        // 地图纹理下一帧在界面绘制前重烘。
+        if std::mem::take(&mut editor.mask_view_dirty) {
+            editor.map_dirty = true;
+        }
     }
 }
 
@@ -1785,7 +1995,26 @@ fn demo_mask_source() -> Option<MaskSource> {
     })
 }
 
-/// 读取 `FPE_VIEW_MODE=planet|mask`：启动时切换视图模式（仅 debug 构建）。
+/// 读取 `FPE_MAP="zoom,center_u,center_v"`：启动时设置地图模式缩放与中心（仅 debug 构建）。
+#[cfg(debug_assertions)]
+fn demo_map_view() -> Option<(f32, f32, f32)> {
+    static VIEW: std::sync::OnceLock<Option<(f32, f32, f32)>> = std::sync::OnceLock::new();
+    *VIEW.get_or_init(|| {
+        let raw = std::env::var("FPE_MAP").ok()?;
+        let parts: Vec<f32> = raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .collect();
+        if parts.len() == 3 {
+            Some((parts[0], parts[1], parts[2]))
+        } else {
+            eprintln!("[map] FPE_MAP 需要 \"zoom,center_u,center_v\": {raw}");
+            None
+        }
+    })
+}
+
+/// 读取 `FPE_VIEW_MODE=planet|map|mask`：启动时切换视图模式（仅 debug 构建）。
 #[cfg(debug_assertions)]
 fn demo_view_mode() -> Option<ViewMode> {
     use std::sync::OnceLock;

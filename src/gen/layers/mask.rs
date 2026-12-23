@@ -187,6 +187,31 @@ pub fn weight_grid(
         .collect()
 }
 
+/// 在 [`weight_grid`] 产出的六面权重图上按球面方向双线性采样（地图模式叠加显示用）。
+pub fn sample_weight_grid(grid: &[Vec<f32>], res: u32, dir: Vec3) -> f32 {
+    if res < 2 || grid.len() != 6 {
+        return 0.0;
+    }
+    let (face, s, t) = crate::planet::cube::face_st_from_dir(dir);
+    let data = &grid[face as usize];
+    let r = res as f32;
+    let fx = ((s.clamp(-1.0, 1.0) + 1.0) * 0.5 * r - 0.5).clamp(0.0, r - 1.0);
+    let fy = ((t.clamp(-1.0, 1.0) + 1.0) * 0.5 * r - 0.5).clamp(0.0, r - 1.0);
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let ri = res as i32;
+    let at = |x: i32, y: i32| -> f32 {
+        let xx = x.rem_euclid(ri) as usize;
+        let yy = y.rem_euclid(ri) as usize;
+        data[yy * res as usize + xx]
+    };
+    let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+    let bot = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+    (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,24 +14,27 @@ use crate::gen::terrain::{
     DEFAULT_MOUNTAIN_AMOUNT,
 };
 use crate::planet::bake::ExportPreset;
+use crate::planet::equirect::MapView;
 use crate::planet::palette::HypsometricScheme;
 use crate::planet::region::RegionMask;
 use crate::{DEFAULT_FACE_RES, DEFAULT_PLANET_RADIUS_M};
 
-/// 视图模式：星球模式（现有 3D 球体）与蒙版模式（以热力/灰度显示当前图层蒙版权重）。
+/// 视图模式：星球（3D 球体）、地图（2:1 经纬平面图）与蒙版（热力显示当前图层蒙版权重）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
     #[default]
     Planet,
+    Map,
     Mask,
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 2] = [ViewMode::Planet, ViewMode::Mask];
+    pub const ALL: [ViewMode; 3] = [ViewMode::Planet, ViewMode::Map, ViewMode::Mask];
 
     pub fn label_key(self) -> &'static str {
         match self {
             ViewMode::Planet => "view.mode.planet",
+            ViewMode::Map => "view.mode.map",
             ViewMode::Mask => "view.mode.mask",
         }
     }
@@ -39,6 +42,7 @@ impl ViewMode {
     pub fn debug_name(self) -> &'static str {
         match self {
             ViewMode::Planet => "planet",
+            ViewMode::Map => "map",
             ViewMode::Mask => "mask",
         }
     }
@@ -46,6 +50,7 @@ impl ViewMode {
     pub fn parse_debug(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "planet" => Some(ViewMode::Planet),
+            "map" => Some(ViewMode::Map),
             "mask" => Some(ViewMode::Mask),
             _ => None,
         }
@@ -162,13 +167,26 @@ pub struct Editor {
     pub sim_requested: bool,
     /// 最近一次图层模拟的提示：`Some((成功, 文案))`。
     pub sim_notice: Option<(bool, String)>,
-    // --- 视图模式（星球 / 蒙版）---
+    // --- 视图模式（星球 / 地图 / 蒙版）---
     /// 当前视图模式。
     pub view_mode: ViewMode,
     /// 蒙版模式下手绘时是否擦除（否则叠加绘制）。
     pub mask_erase: bool,
     /// 蒙版视图纹理需要刷新（图层/蒙版/选区/地形变化时置位）。
     pub mask_view_dirty: bool,
+    // --- 地图模式（2:1 经纬平面图）---
+    /// 地图缩放与平移状态。
+    pub map_view: MapView,
+    /// 中央视口矩形（物理像素，`[x0, y0, x1, y1]`），由界面每帧写入。
+    pub map_viewport_px: [f32; 4],
+    /// 地图纹理需要重新烘焙（高度/调色板/蒙版/选区变化时置位）。
+    pub map_dirty: bool,
+    /// 地图模式是否叠加显示选中图层的蒙版权重。
+    pub map_show_mask: bool,
+    /// 地图模式下左键是否改为绘制手绘蒙版（否则刷地形 / 框选）。
+    pub map_paint_mask: bool,
+    /// 地图模式下光标对应的经纬图参数 `(u, v)`；`None` 表示光标不在图面上。
+    pub map_hover_uv: Option<[f32; 2]>,
     /// 请求重置视角。
     pub reset_view: bool,
     /// 请求回正：俯仰归零、正北朝上（位置不变）。
@@ -245,6 +263,12 @@ impl Default for Editor {
             view_mode: ViewMode::Planet,
             mask_erase: false,
             mask_view_dirty: true,
+            map_view: MapView::default(),
+            map_viewport_px: [0.0; 4],
+            map_dirty: true,
+            map_show_mask: false,
+            map_paint_mask: false,
+            map_hover_uv: None,
             reset_view: false,
             reset_north: false,
             undo_requested: false,
@@ -282,6 +306,18 @@ impl Editor {
         self.selected_palette_stop = 0;
         self.palette = scheme;
         self.palette_dirty = true;
+    }
+
+    /// 当前左键是否用于绘制当前图层的手绘蒙版：
+    /// 蒙版模式始终是；地图模式看「绘制蒙版」开关。
+    pub fn paints_mask(&self) -> bool {
+        self.view_mode == ViewMode::Mask
+            || (self.view_mode == ViewMode::Map && self.map_paint_mask)
+    }
+
+    /// 当前左键拖动是否在创建选区（框选）：需要选区工具且不处于蒙版绘制。
+    pub fn starts_selection(&self) -> bool {
+        self.tool.is_select() && !self.paints_mask()
     }
 }
 

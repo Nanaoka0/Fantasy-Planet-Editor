@@ -38,6 +38,24 @@ pub struct App {
     middle_down: bool,
     /// 键盘修饰键状态（Ctrl+Z / Ctrl+Y 撤销重做要用）。
     modifiers: winit::keyboard::ModifiersState,
+    /// 最近一次光标位置（物理像素），即使被 egui 消费也会更新。
+    pointer_px: Option<(f32, f32)>,
+}
+
+/// 光标是否落在地图模式的经纬图视口内（物理像素）。
+///
+/// 地图模式的中央区域本身由 egui 的 `CentralPanel` 铺满，`consumed` 在画布上也会
+/// 恒为 true，所以这里改用界面回写的视口矩形来判断「在画布上」还是「在面板上」。
+fn pos_on_map(editor: &Editor, x: f32, y: f32) -> bool {
+    if editor.view_mode != ViewMode::Map {
+        return false;
+    }
+    let vp = editor.map_viewport_px;
+    vp[2] > vp[0] && vp[3] > vp[1] && x >= vp[0] && x <= vp[2] && y >= vp[1] && y <= vp[3]
+}
+
+fn pointer_on_map(editor: &Editor, pointer: Option<(f32, f32)>) -> bool {
+    pointer.is_some_and(|(x, y)| pos_on_map(editor, x, y))
 }
 
 impl App {
@@ -54,6 +72,7 @@ impl App {
             right_down: false,
             middle_down: false,
             modifiers: winit::keyboard::ModifiersState::empty(),
+            pointer_px: None,
         }
     }
 
@@ -109,17 +128,31 @@ impl ApplicationHandler for App {
                 session.redraw(&self.lang, &mut self.editor);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if consumed {
-                    // 鼠标在界面上：不显示笔刷光标
-                    session.clear_cursor();
-                } else {
+                self.pointer_px = Some((position.x as f32, position.y as f32));
+                let on_map = pos_on_map(&self.editor, position.x as f32, position.y as f32);
+                // 地图画布上的位移要跟随光标（即使 egui 把画布算作已消费）。
+                if on_map || !consumed {
                     session.set_cursor(position.x as f32, position.y as f32);
                     session.update_region_drag(position.x as f32, position.y as f32);
+                } else {
+                    // 鼠标在界面上：不显示笔刷光标
+                    session.clear_cursor();
                 }
                 // 中键永远不会被界面用到（egui 里没有中键拖动的手势），所以
                 // 中键拖动**不看** `consumed`：即使 egui 把事件算作「已消费」，
                 // 也要让相机转起来，否则中键会整个失灵。
-                if self.middle_down || (!consumed && self.right_down) {
+                if self.editor.view_mode == ViewMode::Map {
+                    // 地图模式：右键 / 中键拖动平移经纬图，不动相机。
+                    if on_map && (self.middle_down || self.right_down) {
+                        if let Some((lx, ly)) = self.last_mouse {
+                            session.pan_map(
+                                &mut self.editor,
+                                (position.x - lx) as f32,
+                                (position.y - ly) as f32,
+                            );
+                        }
+                    }
+                } else if self.middle_down || (!consumed && self.right_down) {
                     if let Some((lx, ly)) = self.last_mouse {
                         let dx = (position.x - lx) as f32;
                         let dy = (position.y - ly) as f32;
@@ -146,6 +179,7 @@ impl ApplicationHandler for App {
                 // 拖着拖着把鼠标甩出窗口（或切到别的窗口）再回来，
                 // 保留旧锚点会让回来后的第一帧吃到几百像素的 dx，视角直接跳走。
                 self.last_mouse = None;
+                self.pointer_px = None;
                 session.clear_cursor();
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -156,6 +190,7 @@ impl ApplicationHandler for App {
                 if std::env::var_os("FPE_INPUT").is_some() {
                     println!("[input] {button:?} pressed={pressed} consumed={consumed}");
                 }
+                let on_map = pointer_on_map(&self.editor, self.pointer_px);
                 if button == MouseButton::Right {
                     // 框选拖拽期间按右键 = 取消这次框选，不转视角。
                     if pressed && session.is_region_dragging() {
@@ -165,25 +200,40 @@ impl ApplicationHandler for App {
                     } else {
                         // 在面板上按右键（拖滑块、开菜单）不是转视角：
                         // 否则「在界面上按下、移进视口」会直接开始旋转。
-                        self.right_down = pressed && !consumed;
+                        // 地图模式下只有落在地图画布上才算平移。
+                        self.right_down = if self.editor.view_mode == ViewMode::Map {
+                            pressed && on_map
+                        } else {
+                            pressed && !consumed
+                        };
                         // 重新按下时清掉"上一位置"，避免第一帧跳一大段
                         if self.right_down {
                             self.last_mouse = None;
                         }
                     }
                 } else if button == MouseButton::Middle {
-                    // 中键 = 旋转相机。界面上没有中键手势，所以不理会 `consumed`，
-                    // 保证无论光标落在视口还是面板上，中键拖动都能转视角。
-                    self.middle_down = pressed;
+                    // 中键 = 旋转相机 / 地图平移。界面上没有中键手势，所以不理会
+                    // `consumed`，保证无论光标落在视口还是面板上都能操作；
+                    // 地图模式下限制在画布内。
+                    self.middle_down = if self.editor.view_mode == ViewMode::Map {
+                        pressed && on_map
+                    } else {
+                        pressed
+                    };
                     if self.middle_down {
                         self.last_mouse = None;
                     }
                 } else if button == MouseButton::Left {
-                    // 左键：区域工具下框选球面区域；其它工具刷地形。
-                    // 点在界面上时交给 egui，不动地形。
+                    // 左键：区域工具下框选球面区域；其它工具刷地形（/画蒙版）。
+                    // 点在界面上时交给 egui，不动地形。地图模式下只认画布区域。
+                    let allow = if self.editor.view_mode == ViewMode::Map {
+                        on_map
+                    } else {
+                        !consumed
+                    };
                     if pressed {
-                        if !consumed {
-                            if self.editor.tool.is_select() && self.editor.view_mode != ViewMode::Mask {
+                        if allow {
+                            if self.editor.starts_selection() {
                                 session.begin_region_drag();
                             } else {
                                 session.begin_stroke();
@@ -210,6 +260,8 @@ impl ApplicationHandler for App {
                             } else if self.editor.selection.is_some() {
                                 self.editor.selection = None;
                                 self.editor.region_notice = None;
+                                self.editor.mask_view_dirty = true;
+                                self.editor.map_dirty = true;
                             }
                         }
                         PhysicalKey::Code(key)
@@ -226,12 +278,16 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !consumed {
-                    let d = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y,
-                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
-                    };
-                    // 以光标下的地表点为焦点缩放（Google Earth 的手感）
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                };
+                // 以光标下的地表点为焦点缩放（Google Earth 的手感）；地图模式只缩放地图。
+                if self.editor.view_mode == ViewMode::Map {
+                    if pointer_on_map(&self.editor, self.pointer_px) {
+                        session.zoom_map(&mut self.editor, d * 0.8);
+                    }
+                } else if !consumed {
                     session.zoom_camera(d * 0.8);
                 }
             }

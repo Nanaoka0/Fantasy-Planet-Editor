@@ -14,7 +14,7 @@ pub mod glacial;
 pub mod mask;
 pub mod wind;
 
-pub use mask::{weight_at, weight_grid, MaskSampleCtx};
+pub use mask::{sample_weight_grid, weight_at, weight_grid, MaskSampleCtx};
 
 use crate::gen::hydrology::RiverSimParams;
 use crate::planet::mask::RasterMask;
